@@ -33,6 +33,8 @@ pub mod rcdom;
 #[cfg(not(ammonia_unstable))]
 mod rcdom;
 
+mod srcset;
+
 mod style;
 
 use html5ever::interface::Attribute;
@@ -2019,6 +2021,19 @@ impl<'a> Builder<'a> {
                             // do not strip out the class attribute.
                             // Banned classes will be filtered later.
                             attr_name == "class" && self.allowed_classes.contains_key(tag_name)
+                        } else if attr_name == "srcset" {
+                            srcset::parse(&attr_val).into_iter().all(
+                                |srcset::ImageSource { url, .. }| {
+                                    let url = Url::parse(&url);
+                                    if let Ok(url) = url {
+                                        self.url_schemes.contains(url.scheme())
+                                    } else if url == Err(url::ParseError::RelativeUrlWithoutBase) {
+                                        !matches!(self.url_relative, UrlRelative::Deny)
+                                    } else {
+                                        false
+                                    }
+                                },
+                            )
                         } else if is_url_attr(tag_name, attr_name) {
                             let url = Url::parse(attr_val);
                             if let Ok(url) = url {
@@ -2393,7 +2408,49 @@ impl<'a> Builder<'a> {
                 let mut drop_attrs = Vec::new();
                 let mut attrs = attrs.borrow_mut();
                 for (i, attr) in attrs.iter_mut().enumerate() {
-                    if is_url_attr(&name.local, &attr.name.local) && is_url_relative(&attr.value) {
+                    if *attr.name.local == *"srcset" {
+                        let mut new_attr = Some(String::new());
+                        let mut src_iter = srcset::parse(&attr.value).into_iter();
+                        while let (
+                            Some(new),
+                            Some(srcset::ImageSource {
+                                url,
+                                width,
+                                density,
+                            }),
+                        ) = (new_attr.as_mut(), src_iter.next())
+                        {
+                            let new_value = if is_url_relative(&url) {
+                                self.url_relative.evaluate(&url)
+                            } else {
+                                Some(url.into())
+                            };
+                            if let Some(new_value) = new_value {
+                                use std::fmt::Write as _;
+                                if !new.is_empty() {
+                                    new.push_str(", ");
+                                }
+                                new.push_str(&new_value);
+                                if let Some(width) = width {
+                                    write!(new, " {width}w")
+                                        .expect("writing to a string is infallible");
+                                }
+                                if let Some(density) = density {
+                                    write!(new, " {density}x")
+                                        .expect("writing to a string is infallible");
+                                }
+                            } else {
+                                new_attr = None;
+                            }
+                        }
+                        if let Some(new_attr) = new_attr {
+                            attr.value = new_attr.into();
+                        } else {
+                            drop_attrs.push(i);
+                        }
+                    } else if is_url_attr(&name.local, &attr.name.local)
+                        && is_url_relative(&attr.value)
+                    {
                         let new_value = self.url_relative.evaluate(&attr.value);
                         if let Some(new_value) = new_value {
                             attr.value = new_value;
@@ -2683,11 +2740,16 @@ fn is_url_attr(element: &str, attr: &str) -> bool {
         // https://html.spec.whatwg.org/#adjust-foreign-attributes
         || (!is_svg_animation_tag_name(element) && attr == "xlink:href")
         || attr == "src"
+        || attr == "srcset"
         || (element == "form" && attr == "action")
         || (element == "object" && attr == "data")
         || ((element == "button" || element == "input") && attr == "formaction")
         || (element == "a" && attr == "ping")
         || (element == "video" && attr == "poster")
+        || (element == "blockquote" && attr == "cite")
+        || (element == "q" && attr == "cite")
+        || (element == "ins" && attr == "cite")
+        || (element == "del" && attr == "cite")
 }
 
 fn is_html_tag(element: &str) -> bool {
@@ -3496,6 +3558,60 @@ mod test {
         let result = clean(fragment);
         assert_eq!(result, "an <a rel=\"noopener noreferrer\">evil</a> example");
     }
+
+    #[test]
+    fn remove_js_cite() {
+        let fragment = "a <q cite=\"https://example.com\">good</q> example";
+        let result = clean(fragment);
+        assert_eq!(result, "a <q cite=\"https://example.com\">good</q> example");
+
+        let fragment = "an <q cite=\"javascript:evil()\">evil</q> example";
+        let result = clean(fragment);
+        assert_eq!(result, "an <q>evil</q> example");
+
+        let fragment = "an <blockquote cite=\"javascript:evil()\">evil</blockquote> example";
+        let result = clean(fragment);
+        assert_eq!(result, "an <blockquote>evil</blockquote> example");
+
+        let fragment = "an <ins cite=\"javascript:evil()\">evil</ins> example";
+        let result = clean(fragment);
+        assert_eq!(result, "an <ins>evil</ins> example");
+
+        let fragment = "an <del cite=\"javascript:evil()\">evil</del> example";
+        let result = clean(fragment);
+        assert_eq!(result, "an <del>evil</del> example");
+    }
+
+    #[test]
+    fn remove_js_srcset() {
+        let mut builder = Builder::new();
+        builder.add_generic_attributes(&["srcset"]);
+
+        let fragment = "an <img srcset=\"javascript:evil 1x,https://good 2x\">evil example";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(result, "an <img>evil example");
+        let fragment = "an <img srcset=\"javascript:evil,https://good 2x\">evil example";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(result, "an <img>evil example");
+        let fragment = "an <img srcset=\"https://good,javascript:evil 2x\">evil example";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(result, "an <img>evil example");
+
+        // now the good examples
+        let fragment = "an <img srcset=\" https://good, https://good2  2x \">good example";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(
+            result,
+            "an <img srcset=\"https://good, https://good2 2x\">good example"
+        );
+        let fragment = "an <img srcset=\" https://good 1x, https://good2  2x \">good example";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(
+            result,
+            "an <img srcset=\"https://good 1x, https://good2 2x\">good example"
+        );
+    }
+
     #[test]
     fn tag_rebalance() {
         let fragment = "<b>AWESOME!";
@@ -3526,6 +3642,21 @@ mod test {
         assert_eq!(
             result,
             "<a href=\"http://example.com/test\" rel=\"noopener noreferrer\">Test</a>"
+        );
+    }
+    #[test]
+    fn rewrite_url_relative_srcset() {
+        let fragment = "<img srcset=\"one, two 1x,https://notriddle.com 3x\">";
+        let result = Builder::new()
+            .url_relative(UrlRelative::RewriteWithBase(
+                Url::parse("http://example.com/").unwrap(),
+            ))
+            .add_generic_attributes(&["srcset"])
+            .clean(fragment)
+            .to_string();
+        assert_eq!(
+            result,
+            "<img srcset=\"http://example.com/one, http://example.com/two 1x, https://notriddle.com 3x\">"
         );
     }
     #[test]
@@ -4165,10 +4296,10 @@ mod test {
         );
     }
 
-
     #[test]
     fn ns_svg_3() {
-        let fragment = "<svg><foreignObject><math><iframe><!--</iframe><img src onerror=alert(1)>-->";
+        let fragment =
+            "<svg><foreignObject><math><iframe><!--</iframe><img src onerror=alert(1)>-->";
         let result = Builder::default()
             .add_tags(&["svg", "foreignObject", "iframe"])
             .strip_comments(false)
@@ -4279,10 +4410,7 @@ mod test {
             .add_tags(&["math", "mi", "iframe"])
             .strip_comments(false)
             .clean(fragment);
-        assert_eq!(
-            result.to_string(),
-            "<math><mi></mi></math>"
-        );
+        assert_eq!(result.to_string(), "<math><mi></mi></math>");
     }
 
     #[test]
@@ -4354,8 +4482,17 @@ mod test {
             </svg>
         "##;
         let result = Builder::default()
-            .add_tags(&["svg", "a", "animateColor", "animateTransform", "animateMotion"])
-            .add_tag_attributes("animateTransform", ["attributeName", "values", "from", "to"])
+            .add_tags(&[
+                "svg",
+                "a",
+                "animateColor",
+                "animateTransform",
+                "animateMotion",
+            ])
+            .add_tag_attributes(
+                "animateTransform",
+                ["attributeName", "values", "from", "to"],
+            )
             .add_tag_attributes("animateMotion", ["attributeName", "values", "from", "to"])
             .add_tag_attributes("animateColor", ["attributeName", "values", "from", "to"])
             .url_relative(UrlRelative::RewriteWithBase(
