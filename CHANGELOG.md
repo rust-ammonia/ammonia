@@ -1,5 +1,24 @@
 # Unreleased
 
+# 4.2.6
+
+* fix: Add missing URL sanitization for the following element/attribute pairs:
+
+  - `<source srcset>`
+  - `<blockquote cite>`
+  - `<q cite>`
+  - `<ins cite>`
+  - `<del cite>`
+
+  The only attribute in this set that [has any behavior in web browsers][cite stackoverflow]
+  is `srcset`, and this attribute isn't enabled by default in ammonia,
+  so there were no vulnerabilities in the default configuration.
+
+  [cite stackoverflow]: https://stackoverflow.com/questions/51051983/what-is-the-purpose-of-the-blockquote-attribute-cite-in-html
+
+  But the specification calls for all of these attributes to contain URLs,
+  so Ammonia should sanitize them.
+
 # 4.2.5
 
 * Security fix: Fix mutation XSS from combining MathML and SVG.
