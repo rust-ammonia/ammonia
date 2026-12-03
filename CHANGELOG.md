@@ -1,5 +1,9 @@
 # Unreleased
 
+* Fix quadratic parse time when many elements are foster-parented out of a table.
+* `ammonia_unstable`: `rcdom::RcDom` no longer implements `TreeSink`. Parse with
+  `rcdom::RcDomSink`, whose `finish` returns the `RcDom`.
+
 # 4.2.5
 
 * Security fix: Fix mutation XSS from combining MathML and SVG.

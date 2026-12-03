@@ -40,10 +40,9 @@ use html5ever::serialize::{serialize, SerializeOpts};
 use html5ever::tendril::stream::TendrilSink;
 use html5ever::tendril::StrTendril;
 use html5ever::tendril::{format_tendril, ByteTendril};
-use html5ever::tree_builder::{NodeOrText, TreeSink};
 use html5ever::{driver as html, local_name, ns, Namespace, QualName};
 use maplit::{hashmap, hashset};
-use rcdom::{Handle, NodeData, RcDom, SerializableHandle};
+use rcdom::{Handle, NodeData, RcDom, RcDomSink, SerializableHandle};
 use std::borrow::{Borrow, Cow};
 use std::cell::Cell;
 use std::cmp::max;
@@ -1972,7 +1971,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             if pass {
-                dom.append(&parent.clone(), NodeOrText::AppendNode(node.clone()));
+                rcdom::append_cleaned_child(&parent, node.clone());
             } else {
                 for sub in node.children.borrow_mut().iter_mut() {
                     sub.parent.replace(Some(Rc::downgrade(&parent)));
@@ -2723,9 +2722,9 @@ impl<'a> Builder<'a> {
     ///
     /// Ammonia conforms to the HTML5 fragment parsing rules,
     /// by parsing the given fragment as if it were included in a <div> tag.
-    fn make_parser() -> html::Parser<RcDom> {
+    fn make_parser() -> html::Parser<RcDomSink> {
         html::parse_fragment(
-            RcDom::default(),
+            RcDomSink::default(),
             html::ParseOpts::default(),
             QualName::new(None, ns!(html), local_name!("div")),
             vec![],

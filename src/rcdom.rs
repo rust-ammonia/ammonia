@@ -99,12 +99,23 @@ pub enum NodeData {
     },
 }
 
+#[derive(Default)]
+struct ParseLinks {
+    first_child: Cell<Option<Handle>>,
+    last_child: Cell<Option<Handle>>,
+    previous_sibling: Cell<Option<WeakHandle>>,
+    next_sibling: Cell<Option<Handle>>,
+}
+
 /// A DOM node.
 pub struct Node {
     /// Parent node.
     pub parent: Cell<Option<WeakHandle>>,
-    /// Child nodes of this node.
+    /// Ordered child nodes, populated when the tree builder finishes.
     pub children: RefCell<Vec<Handle>>,
+    // The tree builder can splice children in constant time. Finish transfers
+    // them to the ordered vectors used by cleaning and serialization.
+    parse_links: ParseLinks,
     /// Represents this node's data.
     pub data: NodeData,
 }
@@ -116,24 +127,59 @@ impl Node {
             data,
             parent: Cell::new(None),
             children: RefCell::new(Vec::new()),
+            parse_links: ParseLinks::default(),
         })
+    }
+
+    fn parent(&self) -> Option<Handle> {
+        let parent = self.parent.take()?;
+        let handle = parent.upgrade().expect("dangling parent link");
+        self.parent.set(Some(parent));
+        Some(handle)
+    }
+
+    fn previous_sibling(&self) -> Option<Handle> {
+        #[cfg(test)]
+        record_sibling_read();
+        let previous = self.parse_links.previous_sibling.take()?;
+        let handle = previous.upgrade().expect("dangling sibling link");
+        self.parse_links.previous_sibling.set(Some(previous));
+        Some(handle)
+    }
+
+    fn take_first_child(&self) -> Option<Handle> {
+        let first = self.parse_links.first_child.take()?;
+        self.parse_links.last_child.set(None);
+        Some(first)
+    }
+
+    fn take_next_sibling(&self) -> Option<Handle> {
+        self.parse_links.previous_sibling.set(None);
+        self.parse_links.next_sibling.take()
+    }
+
+    fn drain_parse_children(&self, children: &mut Vec<Handle>) {
+        let mut child = self.take_first_child();
+        while let Some(node) = child {
+            child = node.take_next_sibling();
+            children.push(node);
+        }
     }
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        let mut nodes = mem::take(&mut *self.children.borrow_mut());
+        let mut nodes = mem::take(self.children.get_mut());
+        self.drain_parse_children(&mut nodes);
         while let Some(node) = nodes.pop() {
-            let children = mem::take(&mut *node.children.borrow_mut());
-            nodes.extend(children.into_iter());
+            nodes.extend(mem::take(&mut *node.children.borrow_mut()));
+            node.drain_parse_children(&mut nodes);
             if let NodeData::Element {
                 ref template_contents,
                 ..
             } = node.data
             {
-                if let Some(template_contents) = template_contents.borrow_mut().take() {
-                    nodes.push(template_contents);
-                }
+                nodes.extend(template_contents.borrow_mut().take());
             }
         }
     }
@@ -151,35 +197,39 @@ impl fmt::Debug for Node {
 /// Reference to a DOM node.
 pub type Handle = Rc<Node>;
 
-/// Weak reference to a DOM node, used for parent pointers.
+/// Weak reference to a DOM node, used for parent and previous-sibling links.
 pub type WeakHandle = Weak<Node>;
 
-/// Append a parentless node to another nodes' children
-fn append(new_parent: &Handle, child: Handle) {
+/// Append a detached child to a finished DOM.
+pub(crate) fn append_cleaned_child(new_parent: &Handle, child: Handle) {
     let previous_parent = child.parent.replace(Some(Rc::downgrade(new_parent)));
     // Invariant: child cannot have existing parent
     assert!(previous_parent.is_none());
     new_parent.children.borrow_mut().push(child);
 }
 
-/// If the node has a parent, get it and this node's position in its children
-fn get_parent_and_index(target: &Handle) -> Option<(Handle, usize)> {
-    if let Some(weak) = target.parent.take() {
-        let parent = weak.upgrade().expect("dangling weak pointer");
-        target.parent.set(Some(weak));
-        let i = match parent
-            .children
-            .borrow()
-            .iter()
-            .enumerate()
-            .find(|&(_, child)| Rc::ptr_eq(child, target))
-        {
-            Some((i, _)) => i,
-            None => panic!("have parent but couldn't find in parent's children!"),
-        };
-        Some((parent, i))
+#[cfg(test)]
+thread_local! {
+    static SIBLING_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_sibling_read() {
+    SIBLING_READS.set(SIBLING_READS.get() + 1);
+}
+
+fn append_parse_child(parent: &Handle, child: Handle) {
+    let previous_parent = child.parent.replace(Some(Rc::downgrade(parent)));
+    assert!(previous_parent.is_none());
+
+    if let Some(previous) = parent.parse_links.last_child.replace(Some(child.clone())) {
+        child
+            .parse_links
+            .previous_sibling
+            .set(Some(Rc::downgrade(&previous)));
+        previous.parse_links.next_sibling.set(Some(child));
     } else {
-        None
+        parent.parse_links.first_child.set(Some(child));
     }
 }
 
@@ -194,9 +244,28 @@ fn append_to_existing_text(prev: &Handle, text: &str) -> bool {
 }
 
 fn remove_from_parent(target: &Handle) {
-    if let Some((parent, i)) = get_parent_and_index(target) {
-        parent.children.borrow_mut().remove(i);
-        target.parent.set(None);
+    let Some(parent) = target.parent.take() else {
+        return;
+    };
+    let parent = parent.upgrade().expect("dangling parent link");
+    let previous = target
+        .parse_links
+        .previous_sibling
+        .take()
+        .map(|previous| previous.upgrade().expect("dangling sibling link"));
+    let next = target.parse_links.next_sibling.take();
+
+    if let Some(previous) = &previous {
+        previous.parse_links.next_sibling.set(next.clone());
+    } else {
+        parent.parse_links.first_child.set(next.clone());
+    }
+    if let Some(next) = next {
+        next.parse_links
+            .previous_sibling
+            .set(previous.as_ref().map(Rc::downgrade));
+    } else {
+        parent.parse_links.last_child.set(previous);
     }
 }
 
@@ -212,10 +281,36 @@ pub struct RcDom {
     pub quirks_mode: Cell<QuirksMode>,
 }
 
-impl TreeSink for RcDom {
-    type Output = Self;
-    fn finish(self) -> Self {
-        self
+/// The tree sink that builds an [`RcDom`].
+///
+/// While parsing, children are held in sibling links, and [`Node::children`]
+/// stays empty. [`TreeSink::finish`] moves them into `children` and returns
+/// the finished [`RcDom`].
+#[derive(Default)]
+pub struct RcDomSink(RcDom);
+
+impl TreeSink for RcDomSink {
+    type Output = RcDom;
+    fn finish(self) -> RcDom {
+        let mut pending = vec![self.0.document.clone()];
+        while let Some(node) = pending.pop() {
+            let mut children = node.children.borrow_mut();
+            node.drain_parse_children(&mut children);
+            pending.extend(
+                children
+                    .iter()
+                    .filter(|child| matches!(child.data, NodeData::Element { .. }))
+                    .cloned(),
+            );
+            if let NodeData::Element {
+                ref template_contents,
+                ..
+            } = node.data
+            {
+                pending.extend(template_contents.borrow().iter().cloned());
+            }
+        }
+        self.0
     }
 
     type Handle = Handle;
@@ -223,11 +318,11 @@ impl TreeSink for RcDom {
     type ElemName<'a> = ExpandedName<'a>;
 
     fn parse_error(&self, msg: Cow<'static, str>) {
-        self.errors.borrow_mut().push(msg);
+        self.0.errors.borrow_mut().push(msg);
     }
 
     fn get_document(&self) -> Handle {
-        self.document.clone()
+        self.0.document.clone()
     }
 
     fn get_template_contents(&self, target: &Handle) -> Handle {
@@ -247,7 +342,7 @@ impl TreeSink for RcDom {
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
-        self.quirks_mode.set(mode);
+        self.0.quirks_mode.set(mode);
     }
 
     fn same_node(&self, x: &Handle, y: &Handle) -> bool {
@@ -288,14 +383,17 @@ impl TreeSink for RcDom {
     fn append(&self, parent: &Handle, child: NodeOrText<Handle>) {
         // Append to an existing Text node if we have one.
         if let NodeOrText::AppendText(ref text) = child {
-            if let Some(h) = parent.children.borrow().last() {
-                if append_to_existing_text(h, text) {
-                    return;
-                }
+            let last_child = parent.parse_links.last_child.take();
+            let merged = last_child
+                .as_ref()
+                .is_some_and(|last| append_to_existing_text(last, text));
+            parent.parse_links.last_child.set(last_child);
+            if merged {
+                return;
             }
         }
 
-        append(
+        append_parse_child(
             parent,
             match child {
                 NodeOrText::AppendText(text) => Node::new(NodeData::Text {
@@ -307,38 +405,43 @@ impl TreeSink for RcDom {
     }
 
     fn append_before_sibling(&self, sibling: &Handle, child: NodeOrText<Handle>) {
-        let (parent, i) = get_parent_and_index(sibling)
+        let parent = sibling
+            .parent()
             .expect("append_before_sibling called on node without parent");
-
-        let child = match (child, i) {
-            // No previous node.
-            (NodeOrText::AppendText(text), 0) => Node::new(NodeData::Text {
-                contents: RefCell::new(text),
-            }),
-
-            // Look for a text node before the insertion point.
-            (NodeOrText::AppendText(text), i) => {
-                let children = parent.children.borrow();
-                let prev = &children[i - 1];
-                if append_to_existing_text(prev, &text) {
-                    return;
+        if let NodeOrText::AppendNode(node) = &child {
+            remove_from_parent(node);
+        }
+        let previous = sibling.previous_sibling();
+        let child = match child {
+            NodeOrText::AppendText(text) => {
+                if let Some(previous) = &previous {
+                    if append_to_existing_text(previous, &text) {
+                        return;
+                    }
                 }
                 Node::new(NodeData::Text {
                     contents: RefCell::new(text),
                 })
             }
-
-            // The tree builder promises we won't have a text node after
-            // the insertion point.
-
-            // Any other kind of node.
-            (NodeOrText::AppendNode(node), _) => node,
+            NodeOrText::AppendNode(node) => node,
         };
 
-        remove_from_parent(&child);
-
         child.parent.set(Some(Rc::downgrade(&parent)));
-        parent.children.borrow_mut().insert(i, child);
+        child
+            .parse_links
+            .previous_sibling
+            .set(previous.as_ref().map(Rc::downgrade));
+        child.parse_links.next_sibling.set(Some(sibling.clone()));
+        sibling
+            .parse_links
+            .previous_sibling
+            .set(Some(Rc::downgrade(&child)));
+
+        if let Some(previous) = previous {
+            previous.parse_links.next_sibling.set(Some(child));
+        } else {
+            parent.parse_links.first_child.set(Some(child));
+        }
     }
 
     fn append_based_on_parent_node(
@@ -364,7 +467,7 @@ impl TreeSink for RcDom {
         _public_id: StrTendril,
         _system_id: StrTendril,
     ) {
-        append(&self.document, Node::new(NodeData::Doctype { name }));
+        append_parse_child(&self.0.document, Node::new(NodeData::Doctype { name }));
     }
 
     fn add_attrs_if_missing(&self, target: &Handle, attrs: Vec<Attribute>) {
@@ -390,16 +493,12 @@ impl TreeSink for RcDom {
     }
 
     fn reparent_children(&self, node: &Handle, new_parent: &Handle) {
-        let mut children = node.children.borrow_mut();
-        let mut new_children = new_parent.children.borrow_mut();
-        for child in children.iter() {
-            let previous_parent = child.parent.replace(Some(Rc::downgrade(new_parent)));
-            assert!(Rc::ptr_eq(
-                node,
-                &previous_parent.unwrap().upgrade().expect("dangling weak")
-            ))
+        let mut next = node.take_first_child();
+        while let Some(child) = next {
+            next = child.take_next_sibling();
+            child.parent.set(None);
+            append_parse_child(new_parent, child);
         }
-        new_children.extend(mem::take(&mut *children));
     }
 
     fn is_mathml_annotation_xml_integration_point(&self, target: &Handle) -> bool {
@@ -497,5 +596,33 @@ impl Serialize for SerializableHandle {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SIBLING_READS;
+    use crate::Builder;
+
+    #[test]
+    fn foster_parenting_reads_at_most_one_sibling_per_element() {
+        let elements = 256;
+        let spans: String = (0..elements)
+            .map(|index| format!("<span>{index}</span>"))
+            .collect();
+        let source = format!("<h1>Heading</h1><table>{spans}<tr><td>Cell</td></tr></table>");
+
+        SIBLING_READS.set(0);
+        let document = Builder::new().clean(&source);
+        let reads = SIBLING_READS.get();
+
+        assert!(
+            reads <= elements,
+            "fostering {elements} elements inspected {reads} siblings"
+        );
+        assert_eq!(
+            document.to_string(),
+            format!("<h1>Heading</h1>{spans}<table><tbody><tr><td>Cell</td></tr></tbody></table>")
+        );
     }
 }
