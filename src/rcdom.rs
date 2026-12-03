@@ -601,8 +601,123 @@ impl Serialize for SerializableHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::SIBLING_READS;
+    use super::{Handle, NodeData, RcDomSink, SIBLING_READS};
     use crate::Builder;
+    use html5ever::tree_builder::{create_element, NodeOrText::AppendNode, TreeSink};
+    use html5ever::{ns, LocalName, QualName};
+    use std::io;
+    use std::rc::Rc;
+
+    fn element(sink: &RcDomSink, name: &str) -> Handle {
+        create_element(
+            sink,
+            QualName::new(None, ns!(html), LocalName::from(name)),
+            vec![],
+        )
+    }
+
+    fn child_names(parent: &Handle) -> Vec<String> {
+        parent
+            .children
+            .borrow()
+            .iter()
+            .map(|child| match &child.data {
+                NodeData::Element { name, .. } => name.local.to_string(),
+                other => panic!("unexpected child {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn misnested_formatting_keeps_reparented_children() {
+        // The adoption agency algorithm detaches <p> from <b> and moves the
+        // text of <p> into a new <b>.
+        let document = Builder::new().clean("<b><p>x</b>y");
+        assert_eq!(document.to_string(), "<b></b><p><b>x</b>y</p>");
+    }
+
+    #[test]
+    fn removing_a_child_relinks_its_siblings() {
+        let sink = RcDomSink::default();
+        let parent = element(&sink, "div");
+        sink.append(&sink.get_document(), AppendNode(parent.clone()));
+        let [a, b, c, d, e] = ["a", "b", "code", "dd", "em"].map(|name| element(&sink, name));
+        for child in [&a, &b, &c] {
+            sink.append(&parent, AppendNode(child.clone()));
+        }
+
+        // Removing the last child moves the append position back.
+        sink.remove_from_parent(&c);
+        sink.append(&parent, AppendNode(d.clone()));
+        // Removing a middle child joins its neighbours.
+        sink.remove_from_parent(&b);
+        sink.append_before_sibling(&d, AppendNode(e.clone()));
+        // Inserting an attached node moves it.
+        sink.append_before_sibling(&a, AppendNode(d.clone()));
+
+        // Dropping the document would empty its descendants.
+        let _dom = sink.finish();
+        assert_eq!(child_names(&parent), ["dd", "a", "em"]);
+        assert!(c.parent.take().is_none());
+        assert!(b.parent.take().is_none());
+    }
+
+    #[test]
+    fn reparenting_appends_children_in_order() {
+        let sink = RcDomSink::default();
+        let [from, to] = ["div", "p"].map(|name| element(&sink, name));
+        let document = sink.get_document();
+        sink.append(&document, AppendNode(from.clone()));
+        sink.append(&document, AppendNode(to.clone()));
+        sink.append(&to, AppendNode(element(&sink, "a")));
+        for name in ["b", "code"] {
+            sink.append(&from, AppendNode(element(&sink, name)));
+        }
+
+        sink.reparent_children(&from, &to);
+        sink.append(&from, AppendNode(element(&sink, "em")));
+
+        let _dom = sink.finish();
+        assert_eq!(child_names(&to), ["a", "b", "code"]);
+        assert_eq!(child_names(&from), ["em"]);
+        for child in to.children.borrow().iter() {
+            let parent = child.parent().expect("reparented child has a parent");
+            assert!(Rc::ptr_eq(&parent, &to));
+        }
+    }
+
+    #[test]
+    fn finish_orders_template_contents() {
+        let sink = RcDomSink::default();
+        let template = element(&sink, "template");
+        sink.append(&sink.get_document(), AppendNode(template.clone()));
+        let contents = sink.get_template_contents(&template);
+        for name in ["a", "b"] {
+            sink.append(&contents, AppendNode(element(&sink, name)));
+        }
+
+        let _dom = sink.finish();
+        assert_eq!(child_names(&contents), ["a", "b"]);
+    }
+
+    #[test]
+    fn failed_read_frees_fostered_siblings_iteratively() {
+        struct FailsAtEnd<'a>(&'a [u8]);
+        impl io::Read for FailsAtEnd<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(io::Error::other("read failed"));
+                }
+                let count = self.0.read(buffer)?;
+                Ok(count)
+            }
+        }
+
+        // Enough siblings to overflow the stack if they were freed recursively.
+        let source = format!("<table>{}", "<span>x</span>".repeat(100_000));
+        let result = Builder::new().clean_from_reader(FailsAtEnd(source.as_bytes()));
+        assert!(result.is_err());
+    }
 
     #[test]
     fn foster_parenting_reads_at_most_one_sibling_per_element() {
