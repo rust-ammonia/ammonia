@@ -31,6 +31,10 @@ but cannot lead to XSS because they only affect images.
   also not enabled by default, so there's no default vulnerabilities there,
   either.
 
+Plus a performance problem.
+
+* fix: Fix quadratic parsing time on tables with lots of foster-parented children.
+
 # 4.2.5
 
 * Security fix: Fix mutation XSS from combining MathML and SVG.
