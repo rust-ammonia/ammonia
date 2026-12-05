@@ -1,0 +1,30 @@
+[package]
+name = "ammonia-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+old_ammonia = { package = "ammonia", version = "4.2.5" }
+
+[dependencies.ammonia]
+path = ".."
+
+[[bin]]
+name = "fuzz_target_1"
+path = "fuzz_targets/fuzz_target_1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compare-with-old"
+path = "fuzz_targets/compare-with-old.rs"
+test = false
+doc = false
+bench = false
