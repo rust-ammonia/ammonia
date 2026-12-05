@@ -1,5 +1,9 @@
 # Unreleased
 
+# 3.3.6
+
+* Prevent `srcset` attribute from being used.
+
 # 3.3.5
 
 * Security fix: Fix mutation XSS from combining MathML and SVG.

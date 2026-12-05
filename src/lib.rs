@@ -1792,6 +1792,10 @@ impl<'a> Builder<'a> {
             assert!(!self.tags.contains(tag_name));
             assert!(!self.tag_attributes.contains_key(tag_name));
         }
+        for v in self.tag_attributes.values() {
+            assert!(!v.contains("srcset"), "srcset is not supported: use 4.1 or 4.2 instead");
+        }
+        assert!(!self.generic_attributes.contains("srcset"), "srcset is not supported: use 4.1 or 4.2 instead");
         assert!(!self.tags.contains("animate"), "SVG animation is not supported: use 4.1 or 4.2 instead");
         assert!(!self.tags.contains("animateTransform"), "SVG animation is not supported: use 4.1 or 4.2 instead");
         assert!(!self.tags.contains("animateMotion"), "SVG animation is not supported: use 4.1 or 4.2 instead");
@@ -3614,6 +3618,17 @@ mod test {
     #[should_panic]
     fn panic_on_clean_content_tag() {
         Builder::new().clean_content_tags(hashset!["a"]).clean("");
+    }
+
+    #[test]
+    #[should_panic]
+    fn panic_on_srcset() {
+        Builder::new().add_generic_attributes(hashset!["srcset"]).clean("");
+    }
+    #[test]
+    #[should_panic]
+    fn panic_on_tag_srcset() {
+        Builder::new().add_tag_attributes("img", hashset!["srcset"]).clean("");
     }
 
     // https://github.com/rust-ammonia/ammonia/security/advisories/GHSA-m6mh-2hw2-555x
