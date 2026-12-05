@@ -3482,7 +3482,9 @@ impl Document {
     ///     # fn main() { do_main().unwrap() }
     #[cfg(ammonia_unstable)]
     pub fn to_dom_node(&self) -> Handle {
-        self.0.document.children.borrow()[0].clone()
+        let first = self.0.document.first_child.replace(None).unwrap();
+        self.0.document.first_child.set(Some(first.clone()));
+        first
     }
 
     fn serialize_opts() -> SerializeOpts {
