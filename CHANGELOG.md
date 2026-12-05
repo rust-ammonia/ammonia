@@ -23,6 +23,8 @@ but cannot lead to XSS because they only affect images.
   But the specification calls for all of these attributes to contain URLs,
   so Ammonia should sanitize them.
 
+  Reported by joshtriplett
+
 * fix: Resolve relative URLs and URL schemes in nested CSS functions:
 
       style="background:image-set(url('not filtered or resolved'))"
@@ -31,9 +33,13 @@ but cannot lead to XSS because they only affect images.
   also not enabled by default, so there's no default vulnerabilities there,
   either.
 
+  Reported by Alanzia
+
 Plus a performance problem.
 
 * fix: Fix quadratic parsing time on tables with lots of foster-parented children.
+
+  Reported by darktasevski
 
 # 4.2.5
 
