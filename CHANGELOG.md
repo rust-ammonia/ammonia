@@ -2,6 +2,16 @@
 
 # 4.1.10
 
+* fix: Fix quadratic parsing time on tables with lots of foster-parented children.
+
+* fix: Resolve relative URLs and URL schemes in nested CSS functions:
+
+      style="background:image-set(url('not filtered or resolved'))"
+
+  This only happens if sanitized `style` attributes are enabled, and they're
+  also not enabled by default, so there's no default vulnerabilities there,
+  either.
+
 * fix: Add missing URL sanitization for the following element/attribute pairs:
 
   - `<source srcset>`
