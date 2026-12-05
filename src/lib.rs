@@ -53,7 +53,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
 use std::io;
 use std::iter::IntoIterator as IntoIter;
-use std::mem;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -1883,10 +1882,7 @@ impl<'a> Builder<'a> {
     /// without having to break Ammonia's API.
     fn clean_dom(&self, dom: RcDom) -> Document {
         let mut id_to_tag_name_map = HashMap::new();
-        let mut id_to_tag_name_stack = vec![{
-            let children = dom.document.children.borrow();
-            children[0].clone()
-        }];
+        let mut id_to_tag_name_stack: Vec<Handle> = dom.document.walk_children().collect();
         while let Some(tag) = id_to_tag_name_stack.pop() {
             if let NodeData::Element { name, attrs, .. } = &tag.data {
                 let attrs = attrs.borrow();
@@ -1899,11 +1895,10 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            id_to_tag_name_stack.extend(tag.children.borrow().iter().map(|x| x.clone()));
+            id_to_tag_name_stack.extend(tag.walk_children());
         }
 
         let mut stack = Vec::new();
-        let mut removed = Vec::new();
         let link_rel = self
             .link_rel
             .map(|link_rel| format_tendril!("{}", link_rel));
@@ -1936,27 +1931,24 @@ impl<'a> Builder<'a> {
                 "stylesheet filtering only works on attributes, not whole stylesheets"
             );
         }
-        let body = {
-            let children = dom.document.children.borrow();
-            children[0].clone()
-        };
-        stack.extend(
-            mem::take(&mut *body.children.borrow_mut())
-                .into_iter()
-                .rev(),
-        );
-        // This design approach is used to prevent pathological content from producing
-        // a stack overflow. The `stack` contains to-be-cleaned nodes, while `remove`,
-        // of course, contains nodes that need to be dropped (we can't just drop them,
-        // because they could have a very deep child tree).
+        let body = dom.document.walk_children().next().unwrap();
+        // need to keep the parent link around,
+        // so we can't use the usual "drain" function
+        //
+        // we clear the parent link as soon as we pop the stack,
+        // so tree builder function's won't see the invalid DOM
+        stack.extend(body.walk_children_rev().map(|h| {
+            h.prev_sibling.set(None);
+            h.next_sibling.set(None);
+            h
+        }));
+        body.first_child.set(None);
+        body.last_child.set(None);
         while let Some(mut node) = stack.pop() {
             if matches!(node.data, NodeData::Element { ref name, .. } if &*name.local == "selectedcontent" && name.ns == ns!(html))
                 && self.is_within(node.clone(), ns!(html), "select")
             {
-                for sub in node.children.borrow_mut().iter_mut() {
-                    sub.parent.replace(None);
-                }
-                *node.children.borrow_mut() = Vec::new();
+                node.drain_children(&mut Vec::new());
             }
             let parent = node.parent
                 .replace(None).expect("a node in the DOM will have a parent, except the root, which is not processed")
@@ -1970,30 +1962,25 @@ impl<'a> Builder<'a> {
                 &id_to_tag_name_map,
             );
             if self.clean_node_content(&node) || !self.check_expected_namespace(&parent, &node) {
-                removed.push(node);
                 continue;
             }
             if pass {
                 dom.append(&parent.clone(), NodeOrText::AppendNode(node.clone()));
             } else {
-                for sub in node.children.borrow_mut().iter_mut() {
+                for sub in node.walk_children() {
                     sub.parent.replace(Some(Rc::downgrade(&parent)));
                 }
             }
-            stack.extend(
-                mem::take(&mut *node.children.borrow_mut())
-                    .into_iter()
-                    .rev(),
-            );
-            if !pass {
-                removed.push(node);
-            }
-        }
-        // Now, imperatively clean up all of the child nodes.
-        // Otherwise, we could wind up with a DoS, either caused by a memory leak,
-        // or caused by a stack overflow.
-        while let Some(node) = removed.pop() {
-            removed.extend_from_slice(&mem::take(&mut *node.children.borrow_mut())[..]);
+            // as mentioned above, we keep the parent link,
+            // but clear the sibling links, to avoid creating
+            // a memory leak
+            stack.extend(node.walk_children_rev().map(|h| {
+                h.prev_sibling.set(None);
+                h.next_sibling.set(None);
+                h
+            }));
+            node.first_child.set(None);
+            node.last_child.set(None);
         }
         Document(dom)
     }
@@ -3430,7 +3417,9 @@ impl Document {
         W: io::Write,
     {
         let opts = Self::serialize_opts();
-        let inner: SerializableHandle = self.0.document.children.borrow()[0].clone().into();
+        let first_child = self.0.document.first_child.replace(None).unwrap();
+        self.0.document.first_child.set(Some(first_child.clone()));
+        let inner: SerializableHandle = first_child.into();
         serialize(writer, &inner, opts)
     }
 
@@ -3532,7 +3521,9 @@ impl Display for Document {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let opts = Self::serialize_opts();
         let mut ret_val = Vec::new();
-        let inner: SerializableHandle = self.0.document.children.borrow()[0].clone().into();
+        let first_child = self.0.document.first_child.replace(None).unwrap();
+        self.0.document.first_child.set(Some(first_child.clone()));
+        let inner: SerializableHandle = first_child.into();
         serialize(&mut ret_val, &inner, opts)
             .expect("Writing to a string shouldn't fail (expect on OOM)");
         String::from_utf8(ret_val)
