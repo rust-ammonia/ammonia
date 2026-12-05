@@ -142,79 +142,23 @@ impl<'a, 'i> DeclarationParser<'i> for Declarations<'_, 'a> {
                     if !value.is_empty() && value.chars().last() != Some(' ') {
                         value.push(' ');
                     }
-                    let url = match Url::parse(url_value) {
-                        Ok(url) if url_schemes.contains(url.scheme()) => Some(url.as_str().into()),
-                        Err(url::ParseError::RelativeUrlWithoutBase)
-                            if !matches!(url_relative, UrlRelative::Deny) =>
-                        {
-                            url_relative.evaluate(&url_value)
-                        }
-                        _ => None,
-                    };
-                    if let Some(url) = url {
-                        // add quotes to URLs,
-                        // because the relative URL rewriter might have done something
-                        value.push_str("url(");
-                        let Ok(_) = QuotedString(url[..].into()).to_css(&mut value) else {
-                            let err = cssparser::BasicParseErrorKind::EndOfInput;
-                            return Err(input.new_error(err));
-                        };
-                        value.push_str(")");
-                        continue;
-                    } else {
+                    if sanitize_unquoted_url(&mut value, &url_value, &url_relative, &url_schemes).is_err() {
                         let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
                         return Err(input.new_error::<()>(err));
                     }
+                    continue;
                 }
 
                 Function(name) if name.eq_ignore_ascii_case("url") => {
                     if !value.is_empty() && value.chars().last() != Some(' ') {
                         value.push(' ');
                     }
-                    let url_value = input.parse_nested_block(|p| {
-                        // this is how quoted urls are parsed
-                        // unquoted urls are handled above
-                        let url_value = match p.next() {
-                            Ok(QuotedString(url_value)) => url_value.to_string(),
-                            Ok(t) => {
-                                let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
-                                return Err(p.new_error::<()>(err));
-                            }
-                            Err(e) => return Err(e.into()),
-                        };
-                        // url must contain a string, and nothing else
-                        match p.next() {
-                            Err(e) if e.kind == BasicParseErrorKind::EndOfInput => {
-                                return Ok(url_value);
-                            }
-                            Err(e) => return Err(e.into()),
-                            Ok(t) => {
-                                let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
-                                return Err(p.new_error::<()>(err));
-                            }
-                        }
-                    })?;
-                    let url = match Url::parse(&url_value) {
-                        Ok(url) if url_schemes.contains(url.scheme()) => Some(url.as_str().into()),
-                        Err(url::ParseError::RelativeUrlWithoutBase)
-                            if !matches!(url_relative, UrlRelative::Deny) =>
-                        {
-                            url_relative.evaluate(&url_value)
-                        }
-                        _ => None,
-                    };
-                    if let Some(url) = url {
-                        value.push_str("url(");
-                        let Ok(_) = QuotedString(url[..].into()).to_css(&mut value) else {
-                            let err = cssparser::BasicParseErrorKind::EndOfInput;
-                            return Err(input.new_error(err));
-                        };
-                        value.push_str(")");
-                        continue;
-                    } else {
-                        let err = cssparser::BasicParseErrorKind::EndOfInput;
+                    let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                    let sanitize_result = sanitize_function_url(input, &mut value, &url_relative, &url_schemes);
+                    if sanitize_result.is_err() {
                         return Err(input.new_error::<()>(err));
                     }
+                    continue;
                 }
 
                 Function(_) => {
@@ -225,30 +169,11 @@ impl<'a, 'i> DeclarationParser<'i> for Declarations<'_, 'a> {
                         let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
                         return Err(input.new_error::<()>(err));
                     };
-                    input.parse_nested_block(|p| {
-                        let mut first = true;
-                        loop {
-                            match p.next() {
-                                Ok(t) => {
-                                    if t.is_parse_error() {
-                                        let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
-                                        return Err(p.new_error(err));
-                                    }
-                                    if !first && t != &Comma {
-                                        value.push(' ');
-                                    }
-                                    let Ok(_) = t.to_css(&mut value) else {
-                                        let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
-                                        return Err(p.new_error::<()>(err));
-                                    };
-                                    first = false;
-                                }
-                                Err(e) if e.kind == BasicParseErrorKind::EndOfInput => break Ok(()),
-                                Err(e) => return Err(e.into()),
-                            }
-                        }
-                    })?;
-                    value.push(')');
+                    let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                    let sanitize_result = sanitize_function(input, &mut value, &url_relative, &url_schemes);
+                    if sanitize_result.is_err() {
+                        return Err(input.new_error::<()>(err));
+                    }
                     continue;
                 }
 
@@ -268,6 +193,151 @@ impl<'a, 'i> DeclarationParser<'i> for Declarations<'_, 'a> {
             Ok((name, value))
         }
     }
+}
+
+fn sanitize_unquoted_url(
+    mut value: &mut String,
+    url_value: &cssparser::CowRcStr<'_>,
+    url_relative: &UrlRelative<'_>,
+    url_schemes: &HashSet<&'_ str>,
+) -> Result<(), ()> {
+    let url = match Url::parse(url_value) {
+        Ok(url) if url_schemes.contains(url.scheme()) => Some(url.as_str().into()),
+        Err(url::ParseError::RelativeUrlWithoutBase)
+            if !matches!(url_relative, UrlRelative::Deny) =>
+        {
+            url_relative.evaluate(&url_value)
+        }
+        _ => None,
+    };
+    if let Some(url) = url {
+        // add quotes to URLs,
+        // because the relative URL rewriter might have done something
+        value.push_str("url(");
+        let Ok(_) = Token::QuotedString(url[..].into()).to_css(&mut value) else {
+            return Err(());
+        };
+        value.push_str(")");
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn sanitize_function_url<'i, 't>(
+    input: &mut Parser<'i, 't>,
+    mut value: &mut String,
+    url_relative: &UrlRelative<'_>,
+    url_schemes: &HashSet<&'_ str>,
+) -> Result<(), ()> {
+    let url_value = input.parse_nested_block(|p| {
+        // this is how quoted urls are parsed
+        // unquoted urls are handled above
+        let url_value = match p.next() {
+            Ok(Token::QuotedString(url_value)) => url_value.to_string(),
+            Ok(t) => {
+                let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                return Err(p.new_error::<()>(err));
+            }
+            Err(e) => {
+                return Err(e.into());
+            }
+        };
+        // url must contain a string, and nothing else
+        match p.next() {
+            Err(e) if e.kind == BasicParseErrorKind::EndOfInput => {
+                return Ok(url_value);
+            }
+            Err(e) => return Err(e.into()),
+            Ok(t) => {
+                let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                return Err(p.new_error::<()>(err));
+            }
+        }
+    }).map_err(|_| ())?;
+    let url = match Url::parse(&url_value) {
+        Ok(url) if url_schemes.contains(url.scheme()) => Some(url.as_str().into()),
+        Err(url::ParseError::RelativeUrlWithoutBase)
+            if !matches!(url_relative, UrlRelative::Deny) =>
+        {
+            url_relative.evaluate(&url_value)
+        }
+        _ => None,
+    };
+    if let Some(url) = url {
+        value.push_str("url(");
+        let Ok(_) = Token::QuotedString(url[..].into()).to_css(&mut value) else {
+            return Err(());
+        };
+        value.push_str(")");
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn sanitize_function<'i, 't>(
+    input: &mut Parser<'i, 't>,
+    mut value: &mut String,
+    url_relative: &UrlRelative<'_>,
+    url_schemes: &HashSet<&'_ str>,
+) -> Result<(), ()> {
+    input.parse_nested_block(|p| {
+        let mut first = true;
+        loop {
+            match p.next() {
+                Ok(t @ Token::UnquotedUrl(url_value)) => {
+                    if !first {
+                        value.push(' ');
+                    }
+                    if sanitize_unquoted_url(value, url_value, url_relative, url_schemes).is_err() {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                        return Err(p.new_error::<()>(err));
+                    }
+                }
+                Ok(t @ Token::Function(name)) if name.eq_ignore_ascii_case("url") => {
+                    if !first {
+                        value.push(' ');
+                    }
+                    let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                    if sanitize_function_url(p, value, url_relative, url_schemes).is_err() {
+                        return Err(p.new_error::<()>(err));
+                    }
+                }
+                Ok(t @ Token::Function(_)) => {
+                    if !first {
+                        value.push(' ');
+                    }
+                    let Ok(_) = t.to_css(&mut value) else {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                        return Err(p.new_error(err));
+                    };
+                    let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                    if sanitize_function(p, value, url_relative, url_schemes).is_err() {
+                        return Err(p.new_error::<()>(err));
+                    }
+                }
+                Ok(t) => {
+                    if t.is_parse_error() {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                        return Err(p.new_error::<()>(err));
+                    }
+                    if !first && t != &Token::Comma {
+                        value.push(' ');
+                    }
+                    let Ok(_) = t.to_css(&mut value) else {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken(t.clone());
+                        return Err(p.new_error::<()>(err));
+                    };
+                }
+                Err(e) if e.kind == BasicParseErrorKind::EndOfInput => break Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+            first = false;
+        }
+    }).map_err(|_| ())?;
+    value.push(')');
+    Ok(())
 }
 
 // find end of declaration (EOF or semicolon) in order to recover
@@ -490,6 +560,28 @@ mod tests {
                 "foo: url(x'y); color: green",
                 &ALLOWED,
                 &UrlRelative::PassThrough,
+                &HashSet::default()
+            ),
+            "color:green"
+        );
+    }
+
+    #[test]
+    fn nested_relative_url() {
+        assert_eq!(
+            filter_style_attribute(
+                "foo: image-set(url(x)); color: green",
+                &ALLOWED,
+                &UrlRelative::PassThrough,
+                &HashSet::default()
+            ),
+            r#"foo:image-set(url("x"));color:green"#
+        );
+        assert_eq!(
+            filter_style_attribute(
+                "foo: image-set(url(x)); color: green",
+                &ALLOWED,
+                &UrlRelative::Deny,
                 &HashSet::default()
             ),
             "color:green"

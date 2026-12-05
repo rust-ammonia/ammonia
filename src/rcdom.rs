@@ -32,8 +32,8 @@
 //!
 //! This implementation stores the information associated with each node once, and then hands out
 //! refs to children. The nodes themselves are reference-counted to avoid copying - you can create
-//! a new ref and then a node will outlive the document. Nodes own their children, but only have
-//! weak references to their parents.
+//! a new ref and then a node will outlive the document. Nodes own their children and siblings,
+//! but only have weak references to their parents.
 //!
 //! [tree structure]: https://en.wikipedia.org/wiki/Tree_(data_structure)
 //! [dom wiki]: https://en.wikipedia.org/wiki/Document_Object_Model
@@ -44,7 +44,6 @@ use std::collections::{HashSet, VecDeque};
 use std::default::Default;
 use std::fmt;
 use std::io;
-use std::mem;
 use std::rc::{Rc, Weak};
 
 use html5ever::tendril::StrTendril;
@@ -103,8 +102,14 @@ pub enum NodeData {
 pub struct Node {
     /// Parent node.
     pub parent: Cell<Option<WeakHandle>>,
-    /// Child nodes of this node.
-    pub children: RefCell<Vec<Handle>>,
+    /// First child node, if any, of this node.
+    pub first_child: Cell<Option<Handle>>,
+    /// Next sibling, if any, of this node.
+    pub next_sibling: Cell<Option<Handle>>,
+    /// Last child node, if any, of this node.
+    pub last_child: Cell<Option<Handle>>,
+    /// Previous sibling, if any, of this node.
+    pub prev_sibling: Cell<Option<Handle>>,
     /// Represents this node's data.
     pub data: NodeData,
 }
@@ -115,17 +120,79 @@ impl Node {
         Rc::new(Node {
             data,
             parent: Cell::new(None),
-            children: RefCell::new(Vec::new()),
+            first_child: Cell::new(None),
+            next_sibling: Cell::new(None),
+            last_child: Cell::new(None),
+            prev_sibling: Cell::new(None),
         })
+    }
+}
+
+impl Node {
+    pub fn drain_children(&self, result: &mut Vec<Handle>) {
+        while let Some(first_child) = self.first_child.replace(None) {
+            self.first_child.set(first_child.next_sibling.replace(None));
+            assert!(first_child.parent.replace(None).is_some());
+            first_child.prev_sibling.replace(None);
+            first_child.next_sibling.replace(None);
+            result.push(first_child);
+        }
+        self.last_child.replace(None);
+    }
+
+    pub fn walk_children(&self) -> impl Iterator<Item = Handle> {
+        struct WalkChildren(Option<Handle>);
+        impl Iterator for WalkChildren {
+            type Item = Handle;
+            fn next(&mut self) -> Option<Handle> {
+                let this = self.0.clone();
+                if let Some(this) = &this {
+                    let next = this.next_sibling.replace(None);
+                    if let Some(next) = &next {
+                        this.next_sibling.set(Some(next.clone()));
+                    }
+                    self.0 = next;
+                }
+                this
+            }
+        }
+        let first = self.first_child.replace(None);
+        if let Some(first) = &first {
+            self.first_child.replace(Some(first.clone()));
+        }
+        WalkChildren(first)
+    }
+
+    pub fn walk_children_rev(&self) -> impl Iterator<Item = Handle> {
+        struct WalkChildrenRev(Option<Handle>);
+        impl Iterator for WalkChildrenRev {
+            type Item = Handle;
+            fn next(&mut self) -> Option<Handle> {
+                let this = self.0.clone();
+                if let Some(this) = &this {
+                    let prev = this.prev_sibling.replace(None);
+                    if let Some(prev) = &prev {
+                        this.prev_sibling.set(Some(prev.clone()));
+                    }
+                    self.0 = prev;
+                }
+                this
+            }
+        }
+        let last = self.last_child.replace(None);
+        if let Some(last) = &last {
+            self.last_child.replace(Some(last.clone()));
+        }
+        WalkChildrenRev(last)
     }
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        let mut nodes = mem::take(&mut *self.children.borrow_mut());
+        let mut nodes = Vec::new();
+        self.drain_children(&mut nodes);
         while let Some(node) = nodes.pop() {
-            let children = mem::take(&mut *node.children.borrow_mut());
-            nodes.extend(children.into_iter());
+            node.drain_children(&mut nodes);
             if let NodeData::Element {
                 ref template_contents,
                 ..
@@ -143,7 +210,7 @@ impl fmt::Debug for Node {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         fmt.debug_struct("Node")
             .field("data", &self.data)
-            .field("children", &self.children)
+            .field("children", &self.walk_children().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -159,28 +226,22 @@ fn append(new_parent: &Handle, child: Handle) {
     let previous_parent = child.parent.replace(Some(Rc::downgrade(new_parent)));
     // Invariant: child cannot have existing parent
     assert!(previous_parent.is_none());
-    new_parent.children.borrow_mut().push(child);
-}
 
-/// If the node has a parent, get it and this node's position in its children
-fn get_parent_and_index(target: &Handle) -> Option<(Handle, usize)> {
-    if let Some(weak) = target.parent.take() {
-        let parent = weak.upgrade().expect("dangling weak pointer");
-        target.parent.set(Some(weak));
-        let i = match parent
-            .children
-            .borrow()
-            .iter()
-            .enumerate()
-            .find(|&(_, child)| Rc::ptr_eq(child, target))
-        {
-            Some((i, _)) => i,
-            None => panic!("have parent but couldn't find in parent's children!"),
-        };
-        Some((parent, i))
+    assert!(child.prev_sibling.replace(None).is_none());
+    assert!(child.next_sibling.replace(None).is_none());
+
+    let old_last_child = new_parent.last_child.replace(None);
+    if let Some(old_last_child) = old_last_child {
+        let old_last_childs_next_sibling = old_last_child.next_sibling.replace(Some(child.clone()));
+        assert!(old_last_childs_next_sibling.is_none());
+        let old_prev_sibling = child.prev_sibling.replace(Some(old_last_child));
+        assert!(old_prev_sibling.is_none());
     } else {
-        None
+        let old_first_child = new_parent.first_child.replace(Some(child.clone()));
+        assert!(old_first_child.is_none());
     }
+    let old_last_child = new_parent.last_child.replace(Some(child));
+    assert!(old_last_child.is_none());
 }
 
 fn append_to_existing_text(prev: &Handle, text: &str) -> bool {
@@ -194,9 +255,61 @@ fn append_to_existing_text(prev: &Handle, text: &str) -> bool {
 }
 
 fn remove_from_parent(target: &Handle) {
-    if let Some((parent, i)) = get_parent_and_index(target) {
-        parent.children.borrow_mut().remove(i);
-        target.parent.set(None);
+    if let Some(parent) = target
+        .parent
+        .replace(None)
+        .and_then(|parent| parent.upgrade())
+    {
+        let prev_sibling = target.prev_sibling.replace(None);
+        let next_sibling = target.next_sibling.replace(None);
+        match (prev_sibling, next_sibling) {
+            (None, None) => {
+                assert!(Rc::ptr_eq(
+                    &parent.first_child.replace(None).unwrap(),
+                    target
+                ));
+                assert!(Rc::ptr_eq(
+                    &parent.last_child.replace(None).unwrap(),
+                    target
+                ));
+            }
+            (None, Some(next_sibling)) => {
+                assert!(Rc::ptr_eq(
+                    &next_sibling.prev_sibling.replace(None).unwrap(),
+                    target
+                ));
+                assert!(Rc::ptr_eq(
+                    &parent.first_child.replace(Some(next_sibling)).unwrap(),
+                    target
+                ));
+            }
+            (Some(prev_sibling), None) => {
+                assert!(Rc::ptr_eq(
+                    &prev_sibling.next_sibling.replace(None).unwrap(),
+                    target
+                ));
+                assert!(Rc::ptr_eq(
+                    &parent.last_child.replace(Some(prev_sibling)).unwrap(),
+                    target
+                ));
+            }
+            (Some(prev_sibling), Some(next_sibling)) => {
+                assert!(Rc::ptr_eq(
+                    &prev_sibling
+                        .next_sibling
+                        .replace(Some(next_sibling.clone()))
+                        .unwrap(),
+                    target
+                ));
+                assert!(Rc::ptr_eq(
+                    &next_sibling
+                        .prev_sibling
+                        .replace(Some(prev_sibling))
+                        .unwrap(),
+                    target
+                ));
+            }
+        }
     }
 }
 
@@ -288,10 +401,12 @@ impl TreeSink for RcDom {
     fn append(&self, parent: &Handle, child: NodeOrText<Handle>) {
         // Append to an existing Text node if we have one.
         if let NodeOrText::AppendText(ref text) = child {
-            if let Some(h) = parent.children.borrow().last() {
-                if append_to_existing_text(h, text) {
+            if let Some(h) = parent.last_child.replace(None) {
+                if append_to_existing_text(&h, text) {
+                    parent.last_child.set(Some(h));
                     return;
                 }
+                parent.last_child.set(Some(h));
             }
         }
 
@@ -307,20 +422,32 @@ impl TreeSink for RcDom {
     }
 
     fn append_before_sibling(&self, sibling: &Handle, child: NodeOrText<Handle>) {
-        let (parent, i) = get_parent_and_index(sibling)
-            .expect("append_before_sibling called on node without parent");
+        let parent = {
+            let parent = sibling
+                .parent
+                .replace(None)
+                .expect("append_before_sibling called on node without parent");
+            sibling.parent.set(Some(parent.clone()));
+            parent.upgrade().expect("parent was dropped at some point")
+        };
 
-        let child = match (child, i) {
+        let prev_sibling = {
+            let prev_sibling = sibling.prev_sibling.replace(None);
+            if let Some(prev_sibling) = &prev_sibling {
+                sibling.prev_sibling.set(Some(prev_sibling.clone()));
+            }
+            prev_sibling
+        };
+
+        let child = match (child, &prev_sibling) {
             // No previous node.
-            (NodeOrText::AppendText(text), 0) => Node::new(NodeData::Text {
+            (NodeOrText::AppendText(text), None) => Node::new(NodeData::Text {
                 contents: RefCell::new(text),
             }),
 
             // Look for a text node before the insertion point.
-            (NodeOrText::AppendText(text), i) => {
-                let children = parent.children.borrow();
-                let prev = &children[i - 1];
-                if append_to_existing_text(prev, &text) {
+            (NodeOrText::AppendText(text), Some(prev_sibling)) => {
+                if append_to_existing_text(prev_sibling, &text) {
                     return;
                 }
                 Node::new(NodeData::Text {
@@ -338,7 +465,27 @@ impl TreeSink for RcDom {
         remove_from_parent(&child);
 
         child.parent.set(Some(Rc::downgrade(&parent)));
-        parent.children.borrow_mut().insert(i, child);
+        assert!(child.next_sibling.replace(Some(sibling.clone())).is_none());
+        if let Some(prev_sibling) = prev_sibling {
+            assert!(Rc::ptr_eq(
+                &prev_sibling
+                    .next_sibling
+                    .replace(Some(child.clone()))
+                    .unwrap(),
+                &sibling
+            ));
+            assert!(Rc::ptr_eq(
+                &sibling.prev_sibling.replace(Some(child.clone())).unwrap(),
+                &prev_sibling
+            ));
+            assert!(child.prev_sibling.replace(Some(prev_sibling)).is_none());
+        } else {
+            assert!(Rc::ptr_eq(
+                &parent.first_child.replace(Some(child.clone())).unwrap(),
+                &sibling
+            ));
+            assert!(sibling.prev_sibling.replace(Some(child)).is_none());
+        }
     }
 
     fn append_based_on_parent_node(
@@ -390,16 +537,11 @@ impl TreeSink for RcDom {
     }
 
     fn reparent_children(&self, node: &Handle, new_parent: &Handle) {
-        let mut children = node.children.borrow_mut();
-        let mut new_children = new_parent.children.borrow_mut();
-        for child in children.iter() {
-            let previous_parent = child.parent.replace(Some(Rc::downgrade(new_parent)));
-            assert!(Rc::ptr_eq(
-                node,
-                &previous_parent.unwrap().upgrade().expect("dangling weak")
-            ))
+        let mut children = Vec::new();
+        node.drain_children(&mut children);
+        for child in children.into_iter() {
+            append(new_parent, child);
         }
-        new_children.extend(mem::take(&mut *children));
     }
 
     fn is_mathml_annotation_xml_integration_point(&self, target: &Handle) -> bool {
@@ -446,13 +588,7 @@ impl Serialize for SerializableHandle {
         let mut ops = VecDeque::new();
         match traversal_scope {
             IncludeNode => ops.push_back(SerializeOp::Open(self.0.clone())),
-            ChildrenOnly(_) => ops.extend(
-                self.0
-                    .children
-                    .borrow()
-                    .iter()
-                    .map(|h| SerializeOp::Open(h.clone())),
-            ),
+            ChildrenOnly(_) => ops.extend(self.0.walk_children().map(SerializeOp::Open)),
         }
 
         while let Some(op) = ops.pop_front() {
@@ -468,10 +604,10 @@ impl Serialize for SerializableHandle {
                             attrs.borrow().iter().map(|at| (&at.name, &at.value[..])),
                         )?;
 
-                        ops.reserve(1 + handle.children.borrow().len());
+                        ops.reserve(1 + handle.walk_children().count());
                         ops.push_front(SerializeOp::Close(name.clone()));
 
-                        for child in handle.children.borrow().iter().rev() {
+                        for child in handle.walk_children_rev() {
                             ops.push_front(SerializeOp::Open(child.clone()));
                         }
                     }
