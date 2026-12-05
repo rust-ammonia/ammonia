@@ -2,6 +2,10 @@
 
 # 4.2.6
 
+Two low-priority URL sanitization related fixes, both of which can lead to
+leaked IP addresses or remote request forgery if ammonia is used in a server,
+but cannot lead to XSS because they only affect images.
+
 * fix: Add missing URL sanitization for the following element/attribute pairs:
 
   - `<source srcset>`
@@ -18,6 +22,14 @@
 
   But the specification calls for all of these attributes to contain URLs,
   so Ammonia should sanitize them.
+
+* fix: Resolve relative URLs and URL schemes in nested CSS functions:
+
+      style="background:image-set(url('not filtered or resolved'))"
+
+  This only happens if sanitized `style` attributes are enabled, and they're
+  also not enabled by default, so there's no default vulnerabilities there,
+  either.
 
 # 4.2.5
 
