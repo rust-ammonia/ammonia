@@ -1,5 +1,12 @@
 # Unreleased
 
+# 4.2.7
+
+* fix: Sanitize `<set href>` as a normal URL when used as MathML, keep the
+  existing anchor-style sanitization when used as SVG.
+
+  Reported by Tudor Brindus (Xyene)
+
 # 4.2.6
 
 Two low-priority URL sanitization related fixes, both of which can lead to
