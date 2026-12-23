@@ -2060,7 +2060,10 @@ impl<'a> Builder<'a> {
                                     })
                                     == Some(true)
                         };
-                    let attr_filter = |tag_name: &str, attr_name: &str, attr_val: &str| {
+                    let attr_filter = |tag_ns: &Namespace,
+                                       tag_name: &str,
+                                       attr_name: &str,
+                                       attr_val: &str| {
                         if !whitelisted(tag_name, attr_name, attr_val) {
                             // If the class attribute is not whitelisted,
                             // but there is a whitelisted set of allowed_classes,
@@ -2080,7 +2083,7 @@ impl<'a> Builder<'a> {
                                     }
                                 },
                             )
-                        } else if is_url_attr(tag_name, attr_name) {
+                        } else if is_url_attr(tag_ns, tag_name, attr_name) {
                             let url = Url::parse(attr_val);
                             if let Ok(url) = url {
                                 self.url_schemes.contains(url.scheme())
@@ -2093,12 +2096,12 @@ impl<'a> Builder<'a> {
                             true
                         }
                     };
-                    attrs
-                        .borrow_mut()
-                        .retain(|attr| attr_filter(&*name.local, &*attr.name.local, &*attr.value));
+                    attrs.borrow_mut().retain(|attr| {
+                        attr_filter(&name.ns, &*name.local, &*attr.name.local, &*attr.value)
+                    });
                     if
                     // https://svgwg.org/specs/animations/#AnimateElement
-                    name.ns == ns!(svg) && is_svg_animation_tag_name(&*name.local) {
+                    is_svg_animation_tag_name(&name.ns, &*name.local) {
                         let animate_name = attrs
                             .borrow()
                             .iter()
@@ -2171,7 +2174,12 @@ impl<'a> Builder<'a> {
                             ) => {
                                 // https://svgwg.org/specs/animations/#ValuesAttribute
                                 animate_values.split(';').all(|attr_val| {
-                                    attr_filter(animate_tag_name, &*animate_name, attr_val)
+                                    attr_filter(
+                                        &ns!(html),
+                                        animate_tag_name,
+                                        &*animate_name,
+                                        attr_val,
+                                    )
                                 })
                             }
                             (
@@ -2182,8 +2190,17 @@ impl<'a> Builder<'a> {
                                 Some(animate_tag_name),
                             ) => {
                                 // https://svgwg.org/specs/animations/#FromAttribute
-                                attr_filter(animate_tag_name, &*animate_name, &*animate_from)
-                                    && attr_filter(animate_tag_name, &*animate_name, &*animate_to)
+                                attr_filter(
+                                    &ns!(html),
+                                    animate_tag_name,
+                                    &*animate_name,
+                                    &*animate_from,
+                                ) && attr_filter(
+                                    &ns!(html),
+                                    animate_tag_name,
+                                    &*animate_name,
+                                    &*animate_to,
+                                )
                             }
                             (
                                 Some(animate_name),
@@ -2193,7 +2210,12 @@ impl<'a> Builder<'a> {
                                 Some(animate_tag_name),
                             ) => {
                                 // https://svgwg.org/specs/animations/#FromAttribute
-                                attr_filter(animate_tag_name, &*animate_name, &*animate_from)
+                                attr_filter(
+                                    &ns!(html),
+                                    animate_tag_name,
+                                    &*animate_name,
+                                    &*animate_from,
+                                )
                             }
                             (
                                 Some(animate_name),
@@ -2203,7 +2225,12 @@ impl<'a> Builder<'a> {
                                 Some(animate_tag_name),
                             ) => {
                                 // https://svgwg.org/specs/animations/#FromAttribute
-                                attr_filter(animate_tag_name, &*animate_name, &*animate_to)
+                                attr_filter(
+                                    &ns!(html),
+                                    animate_tag_name,
+                                    &*animate_name,
+                                    &*animate_to,
+                                )
                             }
                             _ => false,
                         }
@@ -2494,7 +2521,7 @@ impl<'a> Builder<'a> {
                         } else {
                             drop_attrs.push(i);
                         }
-                    } else if is_url_attr(&name.local, &attr.name.local)
+                    } else if is_url_attr(&name.ns, &name.local, &attr.name.local)
                         && is_url_relative(&attr.value)
                     {
                         let new_value = self.url_relative.evaluate(&attr.value);
@@ -2543,7 +2570,7 @@ impl<'a> Builder<'a> {
             }
             if
             // https://svgwg.org/specs/animations/#AnimateElement
-            name.ns == ns!(svg) && is_svg_animation_tag_name(&*name.local) {
+            is_svg_animation_tag_name(&name.ns, &*name.local) {
                 let mut attrs = attrs.borrow_mut();
                 let animate_name = attrs
                     .iter()
@@ -2626,7 +2653,7 @@ impl<'a> Builder<'a> {
                             attrs.swap_remove(i);
                         }
                     }
-                    if is_url_attr(animate_tag_name, &*animate_name) {
+                    if is_url_attr(&ns!(html), animate_tag_name, &*animate_name) {
                         if let Some((i, animate_values)) = attrs
                             .iter_mut()
                             .enumerate()
@@ -2779,12 +2806,12 @@ impl<'a> Builder<'a> {
 }
 
 /// Given an element name and attribute name, determine if the given attribute contains a URL.
-fn is_url_attr(element: &str, attr: &str) -> bool {
-    (!is_svg_animation_tag_name(element) && attr == "href")
+fn is_url_attr(ns: &Namespace, element: &str, attr: &str) -> bool {
+    (!is_svg_animation_tag_name(ns, element) && attr == "href")
         // Don't have to worry about alternate xmlns prefixes, because HTML doesn't
         // parse them, anyway:
         // https://html.spec.whatwg.org/#adjust-foreign-attributes
-        || (!is_svg_animation_tag_name(element) && attr == "xlink:href")
+        || (!is_svg_animation_tag_name(ns, element) && attr == "xlink:href")
         || attr == "src"
         || attr == "srcset"
         || (element == "form" && attr == "action")
@@ -2806,17 +2833,18 @@ fn is_html_tag(element: &str) -> bool {
         )
 }
 
-fn is_svg_animation_tag_name(element: &str) -> bool {
-    matches!(
-        element,
-        // https://svgwg.org/specs/animations/#AnimationElements
-        "animate"
+fn is_svg_animation_tag_name(ns: &Namespace, element: &str) -> bool {
+    *ns == ns!(svg)
+        && matches!(
+            element,
+            // https://svgwg.org/specs/animations/#AnimationElements
+            "animate"
             | "animateMotion"
             | "animateTransform"
             | "set"
             // https://www.w3.org/TR/SVG11/animate.html#AnimateColorElement
             | "animateColor"
-    )
+        )
 }
 
 /// Given an element name, check if it's SVG
@@ -4981,6 +5009,41 @@ mod test {
             .add_tag_attributes("a", ["id", "x", "y"])
             .clean(fragment);
         assert_eq!(result.to_string(), filtered,);
+    }
+
+    #[test]
+    fn ns_svg_vs_mathml_set_href() {
+        let fragment = r##"
+            <svg>
+                <a id="x1">
+                </a>
+                <set href="#x1" attributeName="y" to="0"></set>
+                <set href="https://example.com" attributeName="y" to="0"></set>
+            </svg>
+            <math>
+                <set href="#x1"><mi>x</mi></set>
+                <set href="https://example.com"><mi>x</mi></set>
+            </math>
+        "##;
+        let filtered = r##"
+            <svg>
+                <a id="x1" rel="noopener noreferrer">
+                </a>
+                <set href="#x1" attributeName="y" to="0"></set>
+                
+            </svg>
+            <math>
+                <set><mi>x</mi></set>
+                <set href="https://example.com"><mi>x</mi></set>
+            </math>
+        "##;
+        let result = Builder::default()
+            .add_tags(&["svg", "a", "set", "math", "mi"])
+            .add_tag_attributes("set", ["attributeName", "to", "href"])
+            .add_tag_attributes("a", ["id", "y"])
+            .url_relative(UrlRelative::Deny)
+            .clean(fragment);
+        assert_eq!(result.to_string(), filtered);
     }
 
     #[test]
