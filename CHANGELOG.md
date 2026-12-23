@@ -1,5 +1,12 @@
 # Unreleased
 
+# 4.1.11
+
+* fix: Sanitize `<set href>` as a normal URL when used as MathML, keep the
+  existing anchor-style sanitization when used as SVG.
+
+  Reported by Tudor Brindus (Xyene)
+
 # 4.1.10
 
 * fix: Fix quadratic parsing time on tables with lots of foster-parented children.
