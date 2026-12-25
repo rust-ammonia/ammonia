@@ -38,7 +38,7 @@ mod srcset;
 mod style;
 
 use html5ever::interface::Attribute;
-use html5ever::serialize::{serialize, SerializeOpts};
+use html5ever::serialize::{AttrRef, HtmlSerializer, Serialize, SerializeOpts, Serializer};
 use html5ever::tendril::stream::TendrilSink;
 use html5ever::tendril::StrTendril;
 use html5ever::tendril::{format_tendril, ByteTendril};
@@ -112,17 +112,20 @@ pub fn clean(src: &str) -> String {
 ///     let untrusted = "\n\nhi!";
 ///     let mut b = Builder::new();
 ///     b.add_tags(&["textarea"]);
-///     // This is the bad version
-///     // The user put two newlines at the beginning, but the first one was removed
+///     // This is the bad version:
+///     // The user put two newlines at the beginning, so the first one is stripped on parse
+///     // (leaving one newline in the DOM, which Ammonia serializes with a leading newline
+///     // so the browser also ends up with one).
 ///     let sanitized = b.clean(&format!("<textarea>{}</textarea>", clean_text(untrusted))).to_string();
-///     assert_eq!("<textarea>\nhi!</textarea>", sanitized);
-///     // This is a good version
-///     // The user put two newlines at the beginning, and we add a third one,
-///     // so the result still has two
-///     let sanitized = b.clean(&format!("<textarea>\n{}</textarea>", clean_text(untrusted))).to_string();
 ///     assert_eq!("<textarea>\n\nhi!</textarea>", sanitized);
-///     // This version is also often considered good
-///     // For many applications, leading and trailing whitespace is probably unwanted
+///     // This is a good version:
+///     // The user put two newlines at the beginning, and we add a third one,
+///     // so two newlines remain in the DOM (and Ammonia serializes three so the browser
+///     // preserves both newlines).
+///     let sanitized = b.clean(&format!("<textarea>\n{}</textarea>", clean_text(untrusted))).to_string();
+///     assert_eq!("<textarea>\n\n\nhi!</textarea>", sanitized);
+///     // This version is also often considered good:
+///     // For many applications, leading and trailing whitespace is probably unwanted.
 ///     let sanitized = b.clean(&format!("<textarea>{}</textarea>", clean_text(untrusted.trim()))).to_string();
 ///     assert_eq!("<textarea>hi!</textarea>", sanitized);
 ///
@@ -3414,6 +3417,75 @@ where
 ///     assert_eq!(document.to_string(), output);
 pub struct Document(RcDom);
 
+/// Wrapper around `HtmlSerializer` that preserves leading newlines inside
+/// `<textarea>`, `<pre>`, and `<listing>` elements across HTML parse/serialize
+/// roundtrips.
+///
+/// Per the HTML parsing specification, the parser ignores a single leading
+/// U+000A (LF) immediately after a `<textarea>`, `<pre>`, or `<listing>` start
+/// tag, whereas HTML fragment serialization does not emit a compensating
+/// newline. If the first serialized text inside one of those HTML elements
+/// begins with `\n` or `\r` (which the HTML input stream preprocessor turns
+/// into `\n`), emitting an extra `\n` ensures the DOM roundtrips cleanly and
+/// repeated sanitization is idempotent.
+struct LeadingNewlineSerializer<W: io::Write> {
+    inner: HtmlSerializer<W>,
+    after_ignore_lf_tag: bool,
+}
+
+impl<W: io::Write> LeadingNewlineSerializer<W> {
+    fn new(writer: W, opts: SerializeOpts) -> Self {
+        Self {
+            inner: HtmlSerializer::new(writer, opts),
+            after_ignore_lf_tag: false,
+        }
+    }
+}
+
+impl<W: io::Write> Serializer for LeadingNewlineSerializer<W> {
+    fn start_elem<'a, AttrIter>(&mut self, name: QualName, attrs: AttrIter) -> io::Result<()>
+    where
+        AttrIter: Iterator<Item = AttrRef<'a>>,
+    {
+        self.after_ignore_lf_tag = name.ns == ns!(html)
+            && matches!(
+                name.local,
+                local_name!("textarea") | local_name!("pre") | local_name!("listing")
+            );
+        self.inner.start_elem(name, attrs)
+    }
+
+    fn end_elem(&mut self, name: QualName) -> io::Result<()> {
+        self.after_ignore_lf_tag = false;
+        self.inner.end_elem(name)
+    }
+
+    fn write_text(&mut self, text: &str) -> io::Result<()> {
+        if !text.is_empty() && self.after_ignore_lf_tag {
+            self.after_ignore_lf_tag = false;
+            if text.starts_with(['\n', '\r']) {
+                self.inner.write_text("\n")?;
+            }
+        }
+        self.inner.write_text(text)
+    }
+
+    fn write_comment(&mut self, text: &str) -> io::Result<()> {
+        self.after_ignore_lf_tag = false;
+        self.inner.write_comment(text)
+    }
+
+    fn write_doctype(&mut self, name: &str) -> io::Result<()> {
+        self.after_ignore_lf_tag = false;
+        self.inner.write_doctype(name)
+    }
+
+    fn write_processing_instruction(&mut self, target: &str, data: &str) -> io::Result<()> {
+        self.after_ignore_lf_tag = false;
+        self.inner.write_processing_instruction(target, data)
+    }
+}
+
 impl Document {
     /// Serializes a `Document` instance to a writer.
     ///
@@ -3448,7 +3520,8 @@ impl Document {
         let first_child = self.0.document.first_child.replace(None).unwrap();
         self.0.document.first_child.set(Some(first_child.clone()));
         let inner: SerializableHandle = first_child.into();
-        serialize(writer, &inner, opts)
+        let mut ser = LeadingNewlineSerializer::new(writer, opts.clone());
+        inner.serialize(&mut ser, opts.traversal_scope)
     }
 
     /// Exposes the `Document` instance as an [`rcdom::Handle`].
@@ -3485,7 +3558,7 @@ impl Document {
     ///     use ammonia::Builder;
     ///     use ammonia::rcdom::SerializableHandle;
     ///     use maplit::hashset;
-    ///     use html5ever::serialize::{serialize, SerializeOpts};
+    ///     use html5ever::serialize::{AttrRef, HtmlSerializer, Serialize, SerializeOpts, Serializer};
     ///
     ///     # use std::error::Error;
     ///     # fn do_main() -> Result<(), Box<dyn Error>> {
@@ -3549,12 +3622,8 @@ impl Clone for Document {
 ///     assert_eq!(document.to_string(), output);
 impl Display for Document {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let opts = Self::serialize_opts();
         let mut ret_val = Vec::new();
-        let first_child = self.0.document.first_child.replace(None).unwrap();
-        self.0.document.first_child.set(Some(first_child.clone()));
-        let inner: SerializableHandle = first_child.into();
-        serialize(&mut ret_val, &inner, opts)
+        self.write_to(&mut ret_val)
             .expect("Writing to a string shouldn't fail (expect on OOM)");
         String::from_utf8(ret_val)
             .expect("html5ever only supports UTF8")
@@ -5414,5 +5483,153 @@ mod test {
                 assert_eq!(r, a);
             }
         }
+    }
+
+    #[test]
+    fn roundtrip_textarea_leading_newline() {
+        let mut b = Builder::new();
+        b.add_tags(&["textarea"]);
+
+        let cases = [
+            ("<textarea></textarea>", "<textarea></textarea>"),
+            ("<textarea>hi!</textarea>", "<textarea>hi!</textarea>"),
+            ("<textarea>\n</textarea>", "<textarea></textarea>"),
+            ("<textarea>\nhi!</textarea>", "<textarea>hi!</textarea>"),
+            ("<textarea>\n\n</textarea>", "<textarea>\n\n</textarea>"),
+            (
+                "<textarea>\n\nhi!</textarea>",
+                "<textarea>\n\nhi!</textarea>",
+            ),
+            (
+                "<textarea>\n\n\nhi!</textarea>",
+                "<textarea>\n\n\nhi!</textarea>",
+            ),
+            (
+                "<textarea>&#10;&#10;hi!</textarea>",
+                "<textarea>\n\nhi!</textarea>",
+            ),
+            (
+                "<textarea>\r\n\r\nhi!</textarea>",
+                "<textarea>\n\nhi!</textarea>",
+            ),
+            ("<textarea></textarea>\nhi!", "<textarea></textarea>\nhi!"),
+        ];
+
+        for (input, expected) in cases {
+            let doc = b.clean(input);
+            let output = doc.to_string();
+            assert_eq!(output, expected, "first clean failed for {input:?}");
+            assert_eq!(
+                b.clean(&output).to_string(),
+                expected,
+                "second clean was not idempotent for {input:?}"
+            );
+            assert_eq!(
+                doc.clone().to_string(),
+                expected,
+                "Document::clone changed output for {input:?}"
+            );
+
+            let mut buf = Vec::new();
+            doc.write_to(&mut buf).unwrap();
+            assert_eq!(
+                String::from_utf8(buf).unwrap(),
+                expected,
+                "Document::write_to differed for {input:?}"
+            );
+        }
+
+        // Entity-encoded CR/CRLF at the start of `<textarea>` would be normalized to LF
+        // and stripped on re-parse unless preceded by a newline.
+        let cr_once = b.clean("<textarea>&#13;hi!</textarea>").to_string();
+        assert_eq!(cr_once, "<textarea>\n\rhi!</textarea>");
+        assert_eq!(
+            b.clean(&cr_once).to_string(),
+            "<textarea>\n\nhi!</textarea>"
+        );
+
+        let crlf_once = b.clean("<textarea>&#13;&#10;hi!</textarea>").to_string();
+        assert_eq!(crlf_once, "<textarea>\n\r\nhi!</textarea>");
+        assert_eq!(
+            b.clean(&crlf_once).to_string(),
+            "<textarea>\n\nhi!</textarea>"
+        );
+    }
+
+    #[test]
+    fn roundtrip_pre_and_listing_leading_newline() {
+        let cases = [
+            ("<pre></pre>", "<pre></pre>"),
+            ("<pre>hi!</pre>", "<pre>hi!</pre>"),
+            ("<pre>\nhi!</pre>", "<pre>hi!</pre>"),
+            ("<pre>\n\nhi!</pre>", "<pre>\n\nhi!</pre>"),
+            (
+                "<pre><code>\nhi!</code></pre>",
+                "<pre><code>\nhi!</code></pre>",
+            ),
+            (
+                "<pre><span></span>\nhi!</pre>",
+                "<pre><span></span>\nhi!</pre>",
+            ),
+            ("<pre><!-- comment -->\nhi!</pre>", "<pre>\n\nhi!</pre>"),
+            ("<pre><unknown>\nhi!</unknown></pre>", "<pre>\n\nhi!</pre>"),
+            (
+                "<pre><unknown>\n</unknown>\nhi!</pre>",
+                "<pre>\n\n\nhi!</pre>",
+            ),
+            (
+                "<pre><pre>\n\nhi!</pre></pre>",
+                "<pre><pre>\n\nhi!</pre></pre>",
+            ),
+            (
+                "<pre>\n\n<code>hi!</code></pre>",
+                "<pre>\n\n<code>hi!</code></pre>",
+            ),
+            ("<pre></pre>\nhi!", "<pre></pre>\nhi!"),
+        ];
+
+        for (input, expected) in cases {
+            let output = clean(input);
+            assert_eq!(output, expected, "first clean failed for {input:?}");
+            assert_eq!(
+                clean(&output),
+                expected,
+                "second clean was not idempotent for {input:?}"
+            );
+        }
+
+        // When comments are preserved, the comment already prevents the parser from
+        // stripping the newline after it, so no extra newline should be emitted.
+        let kept_comment = Builder::new()
+            .strip_comments(false)
+            .clean("<pre><!-- comment -->\nhi!</pre>")
+            .to_string();
+        assert_eq!(kept_comment, "<pre><!-- comment -->\nhi!</pre>");
+
+        let mut b = Builder::new();
+        b.add_tags(&["listing"]);
+        assert_eq!(
+            b.clean("<listing>hi!</listing>").to_string(),
+            "<listing>hi!</listing>"
+        );
+        assert_eq!(
+            b.clean("<listing>\nhi!</listing>").to_string(),
+            "<listing>hi!</listing>"
+        );
+        let listing = b.clean("<listing>\n\nhi!</listing>").to_string();
+        assert_eq!(listing, "<listing>\n\nhi!</listing>");
+        assert_eq!(b.clean(&listing).to_string(), "<listing>\n\nhi!</listing>");
+
+        // Inside an SVG HTML integration point, `<textarea>` is in the HTML namespace.
+        let mut svg_b = Builder::new();
+        svg_b.add_tags(&["svg", "foreignObject", "textarea"]);
+        let svg_textarea = svg_b
+            .clean("<svg><foreignObject><textarea>\n\nhi!</textarea></foreignObject></svg>")
+            .to_string();
+        assert_eq!(
+            svg_textarea,
+            "<svg><foreignObject><textarea>\n\nhi!</textarea></foreignObject></svg>"
+        );
+        assert_eq!(svg_b.clean(&svg_textarea).to_string(), svg_textarea);
     }
 }
