@@ -1,5 +1,9 @@
 # Unreleased
 
+# 3.3.7
+
+* Prevent `background` or `ping` attributes from being used.
+
 # 3.3.6
 
 * Prevent `srcset` attribute from being used.
