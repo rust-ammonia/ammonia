@@ -1728,6 +1728,114 @@ impl<'a> Builder<'a> {
     /// invalid declarations and @rules will be removed, with only syntactically valid
     /// declarations kept.
     ///
+    /// # Supported CSS functions
+    ///
+    /// The following functions are handled specially, to filter URLs:
+    ///
+    /// - image
+    /// - image-set
+    /// - url
+    ///
+    /// Other CSS functions, which are allowed because they can't contain URLs:
+    ///
+    /// - abs
+    /// - acos
+    /// - alpha
+    /// - asin
+    /// - atan
+    /// - atan2
+    /// - asin
+    /// - blur
+    /// - brightness
+    /// - calc
+    /// - circle
+    /// - clamp
+    /// - color-mix
+    /// - color
+    /// - conic-gradient
+    /// - contrast-color
+    /// - contrast
+    /// - cos
+    /// - counter
+    /// - counters
+    /// - cross-fade
+    /// - cubic-bezier
+    /// - device-cmyk
+    /// - drop-shadow
+    /// - ellipse
+    /// - exp
+    /// - fit-content
+    /// - grayscale
+    /// - hsl
+    /// - hue-rotate
+    /// - hwb
+    /// - hypot
+    /// - inset
+    /// - invert
+    /// - lab
+    /// - lch
+    /// - light-dark
+    /// - linear-gradient
+    /// - linear
+    /// - log
+    /// - matrix
+    /// - matrix3d
+    /// - max
+    /// - min
+    /// - minmax
+    /// - mod
+    /// - oklab
+    /// - oklch
+    /// - opacity
+    /// - path
+    /// - perspective
+    /// - polygon
+    /// - pow
+    /// - progress
+    /// - radial-gradient
+    /// - random
+    /// - ray
+    /// - rect
+    /// - rem
+    /// - repeat
+    /// - repeating-conic-gradient
+    /// - repeating-linear-gradient
+    /// - repeating-radial-gradient
+    /// - rgb
+    /// - rotate
+    /// - rotate3d
+    /// - rotateX
+    /// - rotateY
+    /// - rotateZ
+    /// - round
+    /// - saturate
+    /// - scale
+    /// - scale3d
+    /// - scaleX
+    /// - scaleY
+    /// - scaleZ
+    /// - sepia
+    /// - shape
+    /// - sibling-count
+    /// - sibling-index
+    /// - sign
+    /// - sin
+    /// - skew
+    /// - skewX
+    /// - skewY
+    /// - sqrt
+    /// - steps
+    /// - superellipse
+    /// - symbols
+    /// - tan
+    /// - translate
+    /// - translate3d
+    /// - translateX
+    /// - translateY
+    /// - translateZ
+    /// - type
+    /// - xywh
+    ///
     /// # Examples
     ///
     ///     use ammonia::Builder;
@@ -2083,6 +2191,17 @@ impl<'a> Builder<'a> {
                                     }
                                 },
                             )
+                        } else if attr_name == "ping" {
+                            attr_val.split_ascii_whitespace().all(|url| {
+                                let url = Url::parse(&url);
+                                if let Ok(url) = url {
+                                    self.url_schemes.contains(url.scheme())
+                                } else if url == Err(url::ParseError::RelativeUrlWithoutBase) {
+                                    !matches!(self.url_relative, UrlRelative::Deny)
+                                } else {
+                                    false
+                                }
+                            })
                         } else if is_url_attr(tag_ns, tag_name, attr_name) {
                             let url = Url::parse(attr_val);
                             if let Ok(url) = url {
@@ -2521,6 +2640,29 @@ impl<'a> Builder<'a> {
                         } else {
                             drop_attrs.push(i);
                         }
+                    } else if *attr.name.local == *"ping" {
+                        let mut new_attr = Some(String::new());
+                        let mut src_iter = attr.value.split_ascii_whitespace().into_iter();
+                        while let (Some(new), Some(url)) = (new_attr.as_mut(), src_iter.next()) {
+                            let new_value = if is_url_relative(&url) {
+                                self.url_relative.evaluate(&url)
+                            } else {
+                                Some(url.into())
+                            };
+                            if let Some(new_value) = new_value {
+                                if !new.is_empty() {
+                                    new.push_str(" ");
+                                }
+                                new.push_str(&new_value);
+                            } else {
+                                new_attr = None;
+                            }
+                        }
+                        if let Some(new_attr) = new_attr {
+                            attr.value = new_attr.into();
+                        } else {
+                            drop_attrs.push(i);
+                        }
                     } else if is_url_attr(&name.ns, &name.local, &attr.name.local)
                         && is_url_relative(&attr.value)
                     {
@@ -2814,6 +2956,8 @@ fn is_url_attr(ns: &Namespace, element: &str, attr: &str) -> bool {
         || (!is_svg_animation_tag_name(ns, element) && attr == "xlink:href")
         || attr == "src"
         || attr == "srcset"
+        // https://html.spec.whatwg.org/#attr-background
+        || (["background", "table", "thead", "tbody", "tfoot", "tr", "td", "th"].contains(&&*attr))
         || (element == "form" && attr == "action")
         || (element == "object" && attr == "data")
         || ((element == "button" || element == "input") && attr == "formaction")
@@ -3663,6 +3807,23 @@ mod test {
     }
 
     #[test]
+    fn remove_js_background() {
+        let fragment = "a <table background=\"https://example.com\"></table> example";
+        let result = Builder::default()
+            .add_generic_attributes(["background"])
+            .clean(fragment)
+            .to_string();
+        assert_eq!(result, "a <table background=\"https://example.com\"></table> example");
+
+        let fragment = "an <table background=\"javascript:evil()\"></table> example";
+        let result = Builder::default()
+            .add_generic_attributes(["background"])
+            .clean(fragment)
+            .to_string();
+        assert_eq!(result, "an <table></table> example");
+    }
+
+    #[test]
     fn remove_js_srcset() {
         let mut builder = Builder::new();
         builder.add_generic_attributes(&["srcset"]);
@@ -3689,6 +3850,36 @@ mod test {
         assert_eq!(
             result,
             "an <img srcset=\"https://good 1x, https://good2 2x\">good example"
+        );
+    }
+
+    #[test]
+    fn remove_js_ping() {
+        let mut builder = Builder::new();
+        builder.add_generic_attributes(&["ping"]);
+
+        let fragment = "an <a ping=\"javascript:evil https://good\">evil example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(result, "an <a rel=\"noopener noreferrer\">evil example</a>");
+        let fragment = "an <a ping=\"javascript:evil https://good\">evil example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(result, "an <a rel=\"noopener noreferrer\">evil example</a>");
+        let fragment = "an <a ping=\"https://good javascript:evil\">evil example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(result, "an <a rel=\"noopener noreferrer\">evil example</a>");
+
+        // now the good examples
+        let fragment = "an <a ping=\" https://good https://good2 \">good example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(
+            result,
+            "an <a ping=\"https://good https://good2\" rel=\"noopener noreferrer\">good example</a>"
+        );
+        let fragment = "an <a ping=\" https://good https://good2  \">good example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(
+            result,
+            "an <a ping=\"https://good https://good2\" rel=\"noopener noreferrer\">good example</a>"
         );
     }
 

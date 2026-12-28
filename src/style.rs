@@ -163,7 +163,23 @@ impl<'a, 'i> DeclarationParser<'i> for Declarations<'_, 'a> {
                     continue;
                 }
 
-                Function(_) => {
+                Function(name)
+                    if name.eq_ignore_ascii_case("image")
+                        || name.eq_ignore_ascii_case("image-set")
+                        || name.eq_ignore_ascii_case("-webkit-image-set") =>
+                {
+                    if !value.is_empty() && value.chars().last() != Some(' ') {
+                        value.push(' ');
+                    }
+                    let Ok(_) = t.to_css(&mut value) else {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                        return Err(ParseError::from_basic_kind(err));
+                    };
+                    sanitize_function_image_set(input, &mut value, &url_relative, &url_schemes)?;
+                    continue;
+                }
+
+                Function(name) if is_known_css_function(name) => {
                     if !value.is_empty() && value.chars().last() != Some(' ') {
                         value.push(' ');
                     }
@@ -274,6 +290,100 @@ fn sanitize_function_url<'i>(
     }
 }
 
+fn sanitize_function_image_set<'i>(
+    input: &mut Parser<'i>,
+    mut value: &mut String,
+    url_relative: &UrlRelative<'_>,
+    url_schemes: &HashSet<&'_ str>,
+) -> Result<(), cssparser::ParseError<()>> {
+    input.parse_nested_block(|p| {
+        let mut first = true;
+        loop {
+            match p.next() {
+                Ok(Token::UnquotedUrl(url_value)) => {
+                    if !first {
+                        value.push(' ');
+                    }
+                    sanitize_unquoted_url(value, url_value, url_relative, url_schemes)?;
+                }
+                Ok(Token::Function(name)) if name.eq_ignore_ascii_case("url") => {
+                    if !first {
+                        value.push(' ');
+                    }
+                    sanitize_function_url(p, value, url_relative, url_schemes)?;
+                }
+                Ok(t @ Token::Function(name))
+                    if name.eq_ignore_ascii_case("image")
+                        || name.eq_ignore_ascii_case("image-set")
+                        || name.eq_ignore_ascii_case("-webkit-image-set") =>
+                {
+                    if !first {
+                        value.push(' ');
+                    }
+                    let Ok(_) = t.to_css(&mut value) else {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                        return Err(ParseError::from_basic_kind(err));
+                    };
+                    sanitize_function_image_set(p, value, url_relative, url_schemes)?;
+                }
+                Ok(t @ Token::Function(name)) if is_known_css_function(name) => {
+                    if !first {
+                        value.push(' ');
+                    }
+                    let Ok(_) = t.to_css(&mut value) else {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                        return Err(ParseError::from_basic_kind(err));
+                    };
+                    sanitize_function(p, value, url_relative, url_schemes)?;
+                }
+                Ok(Token::QuotedString(url_value)) => {
+                    if !first {
+                        value.push(' ');
+                    }
+                    let url = match Url::parse(&url_value) {
+                        Ok(url) if url_schemes.contains(url.scheme()) => Some(url.as_str().into()),
+                        Err(url::ParseError::RelativeUrlWithoutBase)
+                            if !matches!(url_relative, UrlRelative::Deny) =>
+                        {
+                            url_relative.evaluate(&url_value)
+                        }
+                        _ => None,
+                    };
+                    if let Some(url) = url {
+                        value.push_str("url(");
+                        let Ok(_) = Token::QuotedString(url[..].into()).to_css(&mut value) else {
+                            let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                            return Err(ParseError::from_basic_kind(err));
+                        };
+                        value.push_str(")");
+                    } else {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                        return Err(ParseError::from_basic_kind(err));
+                    }
+                }
+                Ok(t) => {
+                    if t.is_parse_error() {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                        return Err(ParseError::from_basic_kind(err));
+                    }
+                    if !first && t != &Token::Comma {
+                        value.push(' ');
+                    }
+                    let Ok(_) = t.to_css(&mut value) else {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                        return Err(ParseError::from_basic_kind(err));
+                    };
+                }
+                Err(e) if e.kind == BasicParseErrorKind::EndOfInput => break Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+            first = false;
+        }
+    })?;
+    value.push(')');
+    Ok(())
+}
+
 fn sanitize_function<'i>(
     input: &mut Parser<'i>,
     mut value: &mut String,
@@ -296,7 +406,21 @@ fn sanitize_function<'i>(
                     }
                     sanitize_function_url(p, value, url_relative, url_schemes)?;
                 }
-                Ok(t @ Token::Function(_)) => {
+                Ok(t @ Token::Function(name))
+                    if name.eq_ignore_ascii_case("image")
+                        || name.eq_ignore_ascii_case("image-set")
+                        || name.eq_ignore_ascii_case("-webkit-image-set") =>
+                {
+                    if !first {
+                        value.push(' ');
+                    }
+                    let Ok(_) = t.to_css(&mut value) else {
+                        let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                        return Err(ParseError::from_basic_kind(err));
+                    };
+                    sanitize_function_image_set(p, value, url_relative, url_schemes)?;
+                }
+                Ok(t @ Token::Function(name)) if is_known_css_function(name) => {
                     if !first {
                         value.push(' ');
                     }
@@ -327,6 +451,108 @@ fn sanitize_function<'i>(
     })?;
     value.push(')');
     Ok(())
+}
+
+fn is_known_css_function(name: &str) -> bool {
+    // NOTE: we can't allow `var` or `attr`, because we have no way to check
+    // if the variable has a URL in it, so we can't sanitize it
+    name.eq_ignore_ascii_case("abs")
+        || name.eq_ignore_ascii_case("acos")
+        || name.eq_ignore_ascii_case("alpha")
+        || name.eq_ignore_ascii_case("asin")
+        || name.eq_ignore_ascii_case("atan")
+        || name.eq_ignore_ascii_case("atan2")
+        || name.eq_ignore_ascii_case("asin")
+        || name.eq_ignore_ascii_case("blur")
+        || name.eq_ignore_ascii_case("brightness")
+        || name.eq_ignore_ascii_case("calc")
+        || name.eq_ignore_ascii_case("circle")
+        || name.eq_ignore_ascii_case("clamp")
+        || name.eq_ignore_ascii_case("color-mix")
+        || name.eq_ignore_ascii_case("color")
+        || name.eq_ignore_ascii_case("conic-gradient")
+        || name.eq_ignore_ascii_case("contrast-color")
+        || name.eq_ignore_ascii_case("contrast")
+        || name.eq_ignore_ascii_case("cos")
+        || name.eq_ignore_ascii_case("counter")
+        || name.eq_ignore_ascii_case("counters")
+        || name.eq_ignore_ascii_case("cross-fade")
+        || name.eq_ignore_ascii_case("cubic-bezier")
+        || name.eq_ignore_ascii_case("device-cmyk")
+        || name.eq_ignore_ascii_case("drop-shadow")
+        || name.eq_ignore_ascii_case("ellipse")
+        || name.eq_ignore_ascii_case("exp")
+        || name.eq_ignore_ascii_case("fit-content")
+        || name.eq_ignore_ascii_case("grayscale")
+        || name.eq_ignore_ascii_case("hsl")
+        || name.eq_ignore_ascii_case("hue-rotate")
+        || name.eq_ignore_ascii_case("hwb")
+        || name.eq_ignore_ascii_case("hypot")
+        || name.eq_ignore_ascii_case("inset")
+        || name.eq_ignore_ascii_case("invert")
+        || name.eq_ignore_ascii_case("lab")
+        || name.eq_ignore_ascii_case("lch")
+        || name.eq_ignore_ascii_case("light-dark")
+        || name.eq_ignore_ascii_case("linear-gradient")
+        || name.eq_ignore_ascii_case("linear")
+        || name.eq_ignore_ascii_case("log")
+        || name.eq_ignore_ascii_case("matrix")
+        || name.eq_ignore_ascii_case("matrix3d")
+        || name.eq_ignore_ascii_case("max")
+        || name.eq_ignore_ascii_case("min")
+        || name.eq_ignore_ascii_case("minmax")
+        || name.eq_ignore_ascii_case("mod")
+        || name.eq_ignore_ascii_case("oklab")
+        || name.eq_ignore_ascii_case("oklch")
+        || name.eq_ignore_ascii_case("opacity")
+        || name.eq_ignore_ascii_case("path")
+        || name.eq_ignore_ascii_case("perspective")
+        || name.eq_ignore_ascii_case("polygon")
+        || name.eq_ignore_ascii_case("pow")
+        || name.eq_ignore_ascii_case("progress")
+        || name.eq_ignore_ascii_case("radial-gradient")
+        || name.eq_ignore_ascii_case("random")
+        || name.eq_ignore_ascii_case("ray")
+        || name.eq_ignore_ascii_case("rect")
+        || name.eq_ignore_ascii_case("rem")
+        || name.eq_ignore_ascii_case("repeat")
+        || name.eq_ignore_ascii_case("repeating-conic-gradient")
+        || name.eq_ignore_ascii_case("repeating-linear-gradient")
+        || name.eq_ignore_ascii_case("repeating-radial-gradient")
+        || name.eq_ignore_ascii_case("rgb")
+        || name.eq_ignore_ascii_case("rotate")
+        || name.eq_ignore_ascii_case("rotate3d")
+        || name.eq_ignore_ascii_case("rotateX")
+        || name.eq_ignore_ascii_case("rotateY")
+        || name.eq_ignore_ascii_case("rotateZ")
+        || name.eq_ignore_ascii_case("round")
+        || name.eq_ignore_ascii_case("saturate")
+        || name.eq_ignore_ascii_case("scale")
+        || name.eq_ignore_ascii_case("scale3d")
+        || name.eq_ignore_ascii_case("scaleX")
+        || name.eq_ignore_ascii_case("scaleY")
+        || name.eq_ignore_ascii_case("scaleZ")
+        || name.eq_ignore_ascii_case("sepia")
+        || name.eq_ignore_ascii_case("shape")
+        || name.eq_ignore_ascii_case("sibling-count")
+        || name.eq_ignore_ascii_case("sibling-index")
+        || name.eq_ignore_ascii_case("sign")
+        || name.eq_ignore_ascii_case("sin")
+        || name.eq_ignore_ascii_case("skew")
+        || name.eq_ignore_ascii_case("skewX")
+        || name.eq_ignore_ascii_case("skewY")
+        || name.eq_ignore_ascii_case("sqrt")
+        || name.eq_ignore_ascii_case("steps")
+        || name.eq_ignore_ascii_case("superellipse")
+        || name.eq_ignore_ascii_case("symbols")
+        || name.eq_ignore_ascii_case("tan")
+        || name.eq_ignore_ascii_case("translate")
+        || name.eq_ignore_ascii_case("translate3d")
+        || name.eq_ignore_ascii_case("translateX")
+        || name.eq_ignore_ascii_case("translateY")
+        || name.eq_ignore_ascii_case("translateZ")
+        || name.eq_ignore_ascii_case("type")
+        || name.eq_ignore_ascii_case("xywh")
 }
 
 // find end of declaration (EOF or semicolon) in order to recover
@@ -569,6 +795,42 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "foo: image-set(url(x)); color: green",
+                &ALLOWED,
+                &UrlRelative::Deny,
+                &HashSet::default()
+            ),
+            "color:green"
+        );
+        assert_eq!(
+            filter_style_attribute(
+                r#"foo: image-set("x" 2x, "y" 1x); color: green"#,
+                &ALLOWED,
+                &UrlRelative::PassThrough,
+                &HashSet::default()
+            ),
+            r#"foo:image-set(url("x") 2x, url("y") 1x);color:green"#
+        );
+        assert_eq!(
+            filter_style_attribute(
+                r#"foo: image-set("x" 2x, "y" 1x); color: green"#,
+                &ALLOWED,
+                &UrlRelative::Deny,
+                &HashSet::default()
+            ),
+            "color:green"
+        );
+        assert_eq!(
+            filter_style_attribute(
+                r#"foo: -webkit-image-set("x" 2x, "y" 1x); color: green"#,
+                &ALLOWED,
+                &UrlRelative::PassThrough,
+                &HashSet::default()
+            ),
+            r#"foo:-webkit-image-set(url("x") 2x, url("y") 1x);color:green"#
+        );
+        assert_eq!(
+            filter_style_attribute(
+                r#"foo: -webkit-image-set("x" 2x, "y" 1x); color: green"#,
                 &ALLOWED,
                 &UrlRelative::Deny,
                 &HashSet::default()
