@@ -1728,6 +1728,114 @@ impl<'a> Builder<'a> {
     /// invalid declarations and @rules will be removed, with only syntactically valid
     /// declarations kept.
     ///
+    /// # Supported CSS functions
+    ///
+    /// The following functions are handled specially, to filter URLs:
+    ///
+    /// - image
+    /// - image-set
+    /// - url
+    ///
+    /// Other CSS functions, which are allowed because they can't contain URLs:
+    ///
+    /// - abs
+    /// - acos
+    /// - alpha
+    /// - asin
+    /// - atan
+    /// - atan2
+    /// - asin
+    /// - blur
+    /// - brightness
+    /// - calc
+    /// - circle
+    /// - clamp
+    /// - color-mix
+    /// - color
+    /// - conic-gradient
+    /// - contrast-color
+    /// - contrast
+    /// - cos
+    /// - counter
+    /// - counters
+    /// - cross-fade
+    /// - cubic-bezier
+    /// - device-cmyk
+    /// - drop-shadow
+    /// - ellipse
+    /// - exp
+    /// - fit-content
+    /// - grayscale
+    /// - hsl
+    /// - hue-rotate
+    /// - hwb
+    /// - hypot
+    /// - inset
+    /// - invert
+    /// - lab
+    /// - lch
+    /// - light-dark
+    /// - linear-gradient
+    /// - linear
+    /// - log
+    /// - matrix
+    /// - matrix3d
+    /// - max
+    /// - min
+    /// - minmax
+    /// - mod
+    /// - oklab
+    /// - oklch
+    /// - opacity
+    /// - path
+    /// - perspective
+    /// - polygon
+    /// - pow
+    /// - progress
+    /// - radial-gradient
+    /// - random
+    /// - ray
+    /// - rect
+    /// - rem
+    /// - repeat
+    /// - repeating-conic-gradient
+    /// - repeating-linear-gradient
+    /// - repeating-radial-gradient
+    /// - rgb
+    /// - rotate
+    /// - rotate3d
+    /// - rotateX
+    /// - rotateY
+    /// - rotateZ
+    /// - round
+    /// - saturate
+    /// - scale
+    /// - scale3d
+    /// - scaleX
+    /// - scaleY
+    /// - scaleZ
+    /// - sepia
+    /// - shape
+    /// - sibling-count
+    /// - sibling-index
+    /// - sign
+    /// - sin
+    /// - skew
+    /// - skewX
+    /// - skewY
+    /// - sqrt
+    /// - steps
+    /// - superellipse
+    /// - symbols
+    /// - tan
+    /// - translate
+    /// - translate3d
+    /// - translateX
+    /// - translateY
+    /// - translateZ
+    /// - type
+    /// - xywh
+    ///
     /// # Examples
     ///
     ///     use ammonia::Builder;
