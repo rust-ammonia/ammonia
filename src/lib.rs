@@ -2132,6 +2132,17 @@ impl<'a> Builder<'a> {
                                     }
                                 },
                             )
+                        } else if attr_name == "ping" {
+                            attr_val.split_ascii_whitespace().all(|url| {
+                                let url = Url::parse(&url);
+                                if let Ok(url) = url {
+                                    self.url_schemes.contains(url.scheme())
+                                } else if url == Err(url::ParseError::RelativeUrlWithoutBase) {
+                                    !matches!(self.url_relative, UrlRelative::Deny)
+                                } else {
+                                    false
+                                }
+                            })
                         } else if is_url_attr(tag_ns, tag_name, attr_name) {
                             let url = Url::parse(attr_val);
                             if let Ok(url) = url {
@@ -2561,6 +2572,29 @@ impl<'a> Builder<'a> {
                                     write!(new, " {density}x")
                                         .expect("writing to a string is infallible");
                                 }
+                            } else {
+                                new_attr = None;
+                            }
+                        }
+                        if let Some(new_attr) = new_attr {
+                            attr.value = new_attr.into();
+                        } else {
+                            drop_attrs.push(i);
+                        }
+                    } else if *attr.name.local == *"ping" {
+                        let mut new_attr = Some(String::new());
+                        let mut src_iter = attr.value.split_ascii_whitespace().into_iter();
+                        while let (Some(new), Some(url)) = (new_attr.as_mut(), src_iter.next()) {
+                            let new_value = if is_url_relative(&url) {
+                                self.url_relative.evaluate(&url)
+                            } else {
+                                Some(url.into())
+                            };
+                            if let Some(new_value) = new_value {
+                                if !new.is_empty() {
+                                    new.push_str(" ");
+                                }
+                                new.push_str(&new_value);
                             } else {
                                 new_attr = None;
                             }
@@ -3738,6 +3772,36 @@ mod test {
         assert_eq!(
             result,
             "an <img srcset=\"https://good 1x, https://good2 2x\">good example"
+        );
+    }
+
+    #[test]
+    fn remove_js_ping() {
+        let mut builder = Builder::new();
+        builder.add_generic_attributes(&["ping"]);
+
+        let fragment = "an <a ping=\"javascript:evil https://good\">evil example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(result, "an <a rel=\"noopener noreferrer\">evil example</a>");
+        let fragment = "an <a ping=\"javascript:evil https://good\">evil example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(result, "an <a rel=\"noopener noreferrer\">evil example</a>");
+        let fragment = "an <a ping=\"https://good javascript:evil\">evil example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(result, "an <a rel=\"noopener noreferrer\">evil example</a>");
+
+        // now the good examples
+        let fragment = "an <a ping=\" https://good https://good2 \">good example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(
+            result,
+            "an <a ping=\"https://good https://good2\" rel=\"noopener noreferrer\">good example</a>"
+        );
+        let fragment = "an <a ping=\" https://good https://good2  \">good example</a>";
+        let result = builder.clean(fragment).to_string();
+        assert_eq!(
+            result,
+            "an <a ping=\"https://good https://good2\" rel=\"noopener noreferrer\">good example</a>"
         );
     }
 
