@@ -2897,6 +2897,8 @@ fn is_url_attr(ns: &Namespace, element: &str, attr: &str) -> bool {
         || (!is_svg_animation_tag_name(ns, element) && attr == "xlink:href")
         || attr == "src"
         || attr == "srcset"
+        // https://html.spec.whatwg.org/#attr-background
+        || (["background", "table", "thead", "tbody", "tfoot", "tr", "td", "th"].contains(&&*attr))
         || (element == "form" && attr == "action")
         || (element == "object" && attr == "data")
         || ((element == "button" || element == "input") && attr == "formaction")
@@ -3743,6 +3745,23 @@ mod test {
         let fragment = "an <del cite=\"javascript:evil()\">evil</del> example";
         let result = clean(fragment);
         assert_eq!(result, "an <del>evil</del> example");
+    }
+
+    #[test]
+    fn remove_js_background() {
+        let fragment = "a <table background=\"https://example.com\"></table> example";
+        let result = Builder::default()
+            .add_generic_attributes(["background"])
+            .clean(fragment)
+            .to_string();
+        assert_eq!(result, "a <table background=\"https://example.com\"></table> example");
+
+        let fragment = "an <table background=\"javascript:evil()\"></table> example";
+        let result = Builder::default()
+            .add_generic_attributes(["background"])
+            .clean(fragment)
+            .to_string();
+        assert_eq!(result, "an <table></table> example");
     }
 
     #[test]
