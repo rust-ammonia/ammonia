@@ -1,5 +1,24 @@
 # Unreleased
 
+# 4.1.12
+
+Two low-priority URL sanitization related fixes, both of which can lead to
+leaked IP addresses or remote request forgery if ammonia is used in a server,
+but cannot lead to XSS because they only affect images and link ping.
+
+Neither these HTML attributes, nor CSS styles, are enabled by default.
+
+* fix: HTML attributes `ping` and `background`:
+
+        <a ping="URL">
+        <body background="URL">
+
+* fix: Resolve relative URLs and URL schemes in strings in CSS `image-set`:
+
+        style="background:image-set('URL')"
+
+Both reported by konde212
+
 # 4.1.11
 
 * fix: Sanitize `<set href>` as a normal URL when used as MathML, keep the
