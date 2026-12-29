@@ -107,7 +107,16 @@ pub fn parse_one_declaration<'i, 'a>(
     url_schemes: &HashSet<&'a str>,
 ) -> Result<(cssparser::CowRcStr<'i>, String), ParseError<()>> {
     let name = input.expect_ident()?.clone();
-    if !valid_properties.contains(&*name) {
+    // CSS property names are ASCII case-insensitive, but custom
+    // properties (`--*`) are case-sensitive.
+    let is_valid = if name.starts_with("--") {
+        valid_properties.contains(&*name)
+    } else {
+        valid_properties
+            .iter()
+            .any(|valid| valid.eq_ignore_ascii_case(&name))
+    };
+    if !is_valid {
         advance(input);
         return Ok(("".into(), String::new()));
     }
@@ -586,6 +595,21 @@ mod tests {
                 &HashSet::default()
             ),
             "font-style:italic",
+        );
+    }
+
+    #[test]
+    fn property_names_are_ascii_case_insensitive() {
+        // CSS property names are ASCII case-insensitive, but custom
+        // properties (`--*`) are case-sensitive.
+        assert_eq!(
+            filter_style_attribute(
+                "COLOR: green; Font-Style: italic; --Foo: 1; --foo: 2",
+                &HashSet::from(["color", "font-style", "--Foo"]),
+                &UrlRelative::PassThrough,
+                &HashSet::default()
+            ),
+            "COLOR:green;Font-Style:italic;--Foo:1"
         );
     }
 
