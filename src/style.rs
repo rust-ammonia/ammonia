@@ -79,9 +79,11 @@ pub fn filter_style_attribute<'a>(
                         advance(&mut p);
                     }
                 }
+                ParseErrorKind::Basic(BasicParseErrorKind::TooManyNestedBlocks) => return String::new(),
                 _ => unreachable!(
                     "parse_one_declaration should only attempt to parse an ident, a colon, \
-                    or a Declaration, so its only errors should be EOF or an unexpected token"
+                    or a Declaration, so its only errors should be EOF or an unexpected token: {:?}",
+                    e.kind,
                 ),
             },
         }
@@ -836,6 +838,43 @@ mod tests {
                 &HashSet::default()
             ),
             "color:green"
+        );
+    }
+
+    #[test]
+    fn deeply_nested() {
+        let mut check = String::from("foo:");
+        for _ in 0..100 {
+            check.push_str("calc(");
+        }
+        for _ in 0..100 {
+            check.push_str(")");
+        }
+        assert_eq!(
+            &filter_style_attribute(
+                &check,
+                &ALLOWED,
+                &UrlRelative::PassThrough,
+                &HashSet::default()
+            ),
+            "",
+        );
+
+        let mut check_not_too_deep = String::from("foo:");
+        for _ in 0..10 {
+            check_not_too_deep.push_str("calc(");
+        }
+        for _ in 0..10 {
+            check_not_too_deep.push_str(")");
+        }
+        assert_eq!(
+            &filter_style_attribute(
+                &check_not_too_deep,
+                &ALLOWED,
+                &UrlRelative::PassThrough,
+                &HashSet::default()
+            ),
+            &check_not_too_deep,
         );
     }
 }
