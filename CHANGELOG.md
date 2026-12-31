@@ -1,5 +1,9 @@
 # Unreleased
 
+# 4.2.9
+
+* fix: Don't crash on pathological deeply-nested `style` rules.
+
 # 4.2.8
 
 Two low-priority URL sanitization related fixes, both of which can lead to
