@@ -370,7 +370,7 @@ pub struct Builder<'a> {
     strip_comments: bool,
     id_prefix: Option<&'a str>,
     generic_attribute_prefixes: Option<HashSet<&'a str>>,
-    style_properties: Option<HashSet<&'a str>>,
+    style_properties: Option<HashSet<String>>,
 }
 
 impl<'a> Default for Builder<'a> {
@@ -1869,7 +1869,16 @@ impl<'a> Builder<'a> {
     ///    # }
     /// ```
     pub fn filter_style_properties(&mut self, value: HashSet<&'a str>) -> &mut Self {
-        self.style_properties = Some(value);
+        self.style_properties = Some(value.iter().map(|prop| {
+            // CSS variables are case-sensitive, but properties are case-insensitive
+            //
+            // https://www.w3.org/TR/css-syntax-3/#style-rules
+            //
+            // > Unless otherwise specified, property names are ASCII case-insensitive.
+            // >
+            // > NOTE: The names of Custom Properties [CSS-VARIABLES] are case-sensitive.
+            if prop.starts_with("--") { prop.to_string() } else { prop.to_ascii_lowercase() }
+        }).collect());
         self
     }
 
@@ -5350,6 +5359,28 @@ mod test {
         builder.add_generic_attributes(&["style"]);
         assert_eq!(String::from(builder.clean(fragment)), expected);
     }
+
+    #[test]
+    fn case_insensitivity_css() {
+        let fragment = r#"
+<p style="background-image:Url(https://example.com/)">ok</p>
+<p style="Background-Image:Url(https://example.com/)">ok</p>
+<p style="--test:Url(https://example.com/)">ok</p>
+<p style="--Test:Url(https://example.com/)">not ok</p>
+        "#;
+        let expected = r#"
+<p style="background-image:url(&quot;https://example.com/&quot;)">ok</p>
+<p style="background-image:url(&quot;https://example.com/&quot;)">ok</p>
+<p style="--test:url(&quot;https://example.com/&quot;)">ok</p>
+<p style="">not ok</p>
+        "#;
+        let mut builder = Builder::new();
+        builder.filter_style_properties(hashset!["background-image", "--test"]);
+        builder.url_relative(UrlRelative::Deny);
+        builder.add_generic_attributes(&["style"]);
+        assert_eq!(String::from(builder.clean(fragment)), expected);
+    }
+
 
     #[test]
     fn generic_attribute_prefixes() {

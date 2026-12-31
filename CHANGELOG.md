@@ -1,5 +1,9 @@
 # Unreleased
 
+# 4.2.10
+
+* fix: Match CSS property names case-insensitively.
+
 # 4.2.9
 
 * fix: Don't crash on pathological deeply-nested `style` rules.
