@@ -1,5 +1,7 @@
 # Unreleased
 
+* fix: Don't truncate declarations that use an unlisted CSS function
+
 # 4.2.9
 
 * fix: Don't crash on pathological deeply-nested `style` rules.
