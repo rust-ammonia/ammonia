@@ -46,7 +46,7 @@ use crate::UrlRelative;
 /// and constructs per [CSSATTR] rules.
 pub fn filter_style_attribute<'a>(
     style: &str,
-    names: &HashSet<&str>,
+    names: &HashSet<String>,
     url_relative: &UrlRelative<'a>,
     url_schemes: &HashSet<&'a str>,
 ) -> String {
@@ -104,17 +104,27 @@ pub fn filter_style_attribute<'a>(
 /// a property is filtered out, it gets parsed as `("", "")`.
 pub fn parse_one_declaration<'i, 'a>(
     input: &mut Parser<'i>,
-    valid_properties: &HashSet<&str>,
+    valid_properties: &HashSet<String>,
     url_relative: &UrlRelative<'a>,
     url_schemes: &HashSet<&'a str>,
 ) -> Result<(cssparser::CowRcStr<'i>, String), ParseError<()>> {
     let name = input.expect_ident()?.clone();
+    
+    // CSS variables are case-sensitive, but properties are case-insensitive
+    //
+    // https://www.w3.org/TR/css-syntax-3/#style-rules
+    //
+    // > Unless otherwise specified, property names are ASCII case-insensitive.
+    // >
+    // > NOTE: The names of Custom Properties [CSS-VARIABLES] are case-sensitive.
+    let name = if name.starts_with("--") { name.to_string() } else { name.to_ascii_lowercase() };
+
     if !valid_properties.contains(&*name) {
         advance(input);
         return Ok(("".into(), String::new()));
     }
     input.expect_colon()?;
-    Declarations(url_relative, url_schemes).parse_value(name, input, &input.state())
+    Declarations(url_relative, url_schemes).parse_value(name.into(), input, &input.state())
 }
 
 struct Declarations<'x, 'a: 'x>(&'x UrlRelative<'a>, &'x HashSet<&'a str>);
@@ -599,7 +609,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "font-style: italic",
-                &HashSet::from(["font-style"]),
+                &HashSet::from(["font-style".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -612,7 +622,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "font-style: italic;",
-                &HashSet::from(["font-style"]),
+                &HashSet::from(["font-style".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -625,7 +635,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "background: no-repeat center/80% url(\"../img/image.png\");",
-                &HashSet::from(["background"]),
+                &HashSet::from(["background".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -639,7 +649,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "@unsupported { splines: reticulating } color: green",
-                &HashSet::from(["color", "splines"]),
+                &HashSet::from(["color".to_owned(), "splines".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -652,7 +662,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "@charset 'utf-8'; color: green",
-                &HashSet::from(["color"]),
+                &HashSet::from(["color".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -661,7 +671,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "@foo url(https://example.org); color: green",
-                &HashSet::from(["color"]),
+                &HashSet::from(["color".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -670,7 +680,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "@media screen { color: red }; color: green",
-                &HashSet::from(["color"]),
+                &HashSet::from(["color".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -680,7 +690,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "@scope (main) { div { color: red } }; color: green",
-                &HashSet::from(["color"]),
+                &HashSet::from(["color".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -690,7 +700,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "@import url(https://tracker.example/a.css); color: green",
-                &HashSet::from(["color"]),
+                &HashSet::from(["color".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -703,7 +713,7 @@ mod tests {
         assert_eq!(
             filter_style_attribute(
                 "content: ''",
-                &HashSet::from(["content"]),
+                &HashSet::from(["content".to_owned()]),
                 &UrlRelative::PassThrough,
                 &HashSet::default()
             ),
@@ -711,7 +721,7 @@ mod tests {
         )
     }
 
-    static ALLOWED: LazyLock<HashSet<&str>> = LazyLock::new(|| HashSet::from(["color", "foo"]));
+    static ALLOWED: LazyLock<HashSet<String>> = LazyLock::new(|| HashSet::from(["color".to_owned(), "foo".to_owned()]));
     #[test]
     fn multiple() {
         assert_eq!(
@@ -728,7 +738,7 @@ mod tests {
     /// https://www.w3.org/TR/CSS21/syndata.html#:~:text=malformed%20declarations
     #[test]
     fn malformed_declarations() {
-        let h = &HashSet::from(["color"]);
+        let h = &HashSet::from(["color".to_owned()]);
         for decl in [
             "color:green",
             "color:green; color",

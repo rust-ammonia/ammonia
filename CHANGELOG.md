@@ -1,5 +1,6 @@
 # Unreleased
 
+* fix: Match CSS property names case-insensitively.
 * fix: Don't truncate declarations that use an unlisted CSS function
 
 # 4.2.9
