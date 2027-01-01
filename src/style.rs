@@ -203,6 +203,12 @@ impl<'a, 'i> DeclarationParser<'i> for Declarations<'_, 'a> {
                     continue;
                 }
 
+                // The arguments of any other function are not checked, so the whole declaration goes.
+                Function(_) => {
+                    let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                    return Err(ParseError::from_basic_kind(err));
+                }
+
                 _ => (),
             }
             if !value.is_empty() && value.chars().last() != Some(' ') {
@@ -348,6 +354,10 @@ fn sanitize_function_image_set<'i>(
                     };
                     sanitize_function(p, value, url_relative, url_schemes)?;
                 }
+                Ok(Token::Function(_)) => {
+                    let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                    return Err(ParseError::from_basic_kind(err));
+                }
                 Ok(Token::QuotedString(url_value)) => {
                     if !first {
                         value.push(' ');
@@ -442,6 +452,10 @@ fn sanitize_function<'i>(
                     };
                     sanitize_function(p, value, url_relative, url_schemes)?;
                 }
+                Ok(Token::Function(_)) => {
+                    let err = cssparser::BasicParseErrorKind::UnexpectedToken;
+                    return Err(ParseError::from_basic_kind(err));
+                }
                 Ok(t) => {
                     if t.is_parse_error() {
                         let err = cssparser::BasicParseErrorKind::UnexpectedToken;
@@ -497,6 +511,7 @@ fn is_known_css_function(name: &str) -> bool {
         || name.eq_ignore_ascii_case("fit-content")
         || name.eq_ignore_ascii_case("grayscale")
         || name.eq_ignore_ascii_case("hsl")
+        || name.eq_ignore_ascii_case("hsla")
         || name.eq_ignore_ascii_case("hue-rotate")
         || name.eq_ignore_ascii_case("hwb")
         || name.eq_ignore_ascii_case("hypot")
@@ -532,6 +547,7 @@ fn is_known_css_function(name: &str) -> bool {
         || name.eq_ignore_ascii_case("repeating-linear-gradient")
         || name.eq_ignore_ascii_case("repeating-radial-gradient")
         || name.eq_ignore_ascii_case("rgb")
+        || name.eq_ignore_ascii_case("rgba")
         || name.eq_ignore_ascii_case("rotate")
         || name.eq_ignore_ascii_case("rotate3d")
         || name.eq_ignore_ascii_case("rotateX")
@@ -849,6 +865,46 @@ mod tests {
             ),
             "color:green"
         );
+    }
+
+    #[test]
+    fn legacy_color_functions() {
+        for style in [
+            "foo:rgba(0, 0, 0, 0.5);color:green",
+            "foo:hsla(120, 50%, 50%, 0.5);color:green",
+        ] {
+            assert_eq!(
+                &filter_style_attribute(
+                    style,
+                    &ALLOWED,
+                    &UrlRelative::PassThrough,
+                    &HashSet::default()
+                ),
+                style,
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_function_drops_only_its_declaration() {
+        for style in [
+            "foo:unknown(1, 2);color:green",
+            "foo:1px unknown(1, 2) 2px;color:green",
+            "foo:calc(1px + unknown(1, 2));color:green",
+            "foo:image-set(unknown(1, 2));color:green",
+            "foo:unknown(1;2);color:green",
+        ] {
+            assert_eq!(
+                &filter_style_attribute(
+                    style,
+                    &ALLOWED,
+                    &UrlRelative::PassThrough,
+                    &HashSet::default()
+                ),
+                "color:green",
+                "{style}",
+            );
+        }
     }
 
     #[test]

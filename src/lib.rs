@@ -1767,6 +1767,7 @@ impl<'a> Builder<'a> {
     /// - fit-content
     /// - grayscale
     /// - hsl
+    /// - hsla
     /// - hue-rotate
     /// - hwb
     /// - hypot
@@ -1802,6 +1803,7 @@ impl<'a> Builder<'a> {
     /// - repeating-linear-gradient
     /// - repeating-radial-gradient
     /// - rgb
+    /// - rgba
     /// - rotate
     /// - rotate3d
     /// - rotateX
